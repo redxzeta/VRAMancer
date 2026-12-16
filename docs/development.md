@@ -13,7 +13,7 @@ make verify
 
 `make context` reads local Git metadata, the module and tracked changes. It reports dirty status even when a new file has no tracked directory entry. It omits remote URLs, commit messages and untracked filenames. Verify the integration head separately before delivery.
 
-`make doctor` checks local prerequisites without installing software. `make verify` runs the following stages in order.
+`make doctor` checks the selected Go toolchain and local prerequisites offline. If the preferred toolchain is missing, run `go version` in the repository to let Go fetch it, or select an installed supported toolchain with `GOTOOLCHAIN`. `make verify` runs the following stages in order.
 
 1. Check development prerequisites.
 2. `make check` validates local documentation references, runs `go vet` and uncached tests.

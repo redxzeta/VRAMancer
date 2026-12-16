@@ -8,7 +8,7 @@ See the [Mermaid architecture and lifecycle diagrams](docs/architecture.md) for 
 
 ## Build and try it without a GPU
 
-Use Linux amd64, Git, Make and Go (module minimum 1.25, preferred toolchain 1.26.3). Local validation uses Python 3.9+ with pidfd support for development checks and a Python child-process fixture. Race tests also need a C compiler.
+Use Linux amd64, Git, Make and Go (module minimum 1.26.12, preferred toolchain 1.27.5). Local validation uses Python 3.9+ with pidfd support for development checks and a Python child-process fixture. Race tests also need a C compiler.
 
 ```sh
 git clone --branch mikoshi https://github.com/redxzeta/VRAMancer.git

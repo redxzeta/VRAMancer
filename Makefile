@@ -35,4 +35,7 @@ verify: ## Run doctor, check, race, build and smoke in sequence
 	@$(MAKE) --no-print-directory smoke
 
 notices: ## Regenerate third-party notices after dependency changes
-	sh scripts/third-party-notices.sh > THIRD_PARTY_NOTICES
+	@set -eu; tmp=$$(mktemp ./THIRD_PARTY_NOTICES.XXXXXX); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	sh scripts/third-party-notices.sh > "$$tmp"; \
+	chmod 0644 "$$tmp"; mv "$$tmp" THIRD_PARTY_NOTICES

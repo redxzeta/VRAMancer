@@ -1,7 +1,8 @@
 #!/bin/sh
 # A prerequisite check must not download a toolchain or contact a daemon.
 set -eu
-export GOTOOLCHAIN=local GOPROXY=off
+# Honor the same toolchain selection as the build, using only installed or cached Go.
+export GOPROXY=off GONOPROXY=none
 failed=0
 check() {
 	if "$@" >/dev/null 2>&1; then
@@ -18,7 +19,7 @@ for label in git make python3 go; do check command -v "$label"; done
 if command -v go >/dev/null; then
 	minimum=$(awk '$1=="go" {print $2}' go.mod)
 	version=$(go env GOVERSION 2>/dev/null || true)
-	label="Go >= $minimum (local ${version:-unknown})"
+	label="Go >= $minimum (selected ${version:-unavailable})"
 	check awk -v v="$version" -v min="$minimum" 'BEGIN {
 		sub(/^go/, "", v); split(v, a, /[.]/); split(min, b, /[.]/)
 		for (i=1; i<=3; i++) if (a[i]+0 != b[i]+0) exit (a[i]+0 < b[i]+0)
