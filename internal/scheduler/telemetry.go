@@ -19,6 +19,9 @@ func (s *Scheduler) fresh() bool {
 	return s.snapOK && s.snapFailures == 0 && s.snap.Fresh(s.cfg.GPU.PollInterval)
 }
 
+// onSnapshot reconciles PID measurements against reservations. Attribute
+// only known children. The remainder includes external and driver memory.
+// A poll begun before a load or exit cannot confirm the new allocation.
 func (s *Scheduler) onSnapshot(e evSnapshot) {
 	s.polling = false
 	now := s.now()

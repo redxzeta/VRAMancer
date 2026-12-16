@@ -1,12 +1,14 @@
 # VRAMancer
 
-VRAMancer schedules local inference for several trusted applications on one Linux host with one NVIDIA GPU. It runs your existing llama.cpp server binary against local GGUF files, keeps useful models resident and gives interactive requests priority over background work.
+VRAMancer schedules local inference for one homelab operator running several trusted applications on a Linux host with one NVIDIA GPU. It runs your existing llama.cpp server binary against local GGUF files, keeps useful models resident and gives interactive requests priority over background work.
 
 One Go binary contains the HTTP proxy, scheduler, process supervisor, dashboard and Prometheus endpoint. Queues live in memory and disappear on restart. There is no database, model downloader, frontend build or hosted release pipeline.
 
+See the [Mermaid architecture and lifecycle diagrams](docs/architecture.md) for how a request runs. For maintenance, start with the [agent guide](AGENTS.md) and [roadmap](ROADMAP.md).
+
 ## Build and try it without a GPU
 
-Use Linux amd64, Git, Make and Go (module minimum 1.25, preferred toolchain 1.26.3). Local validation uses Python 3 for the child-process fixture. Race tests also need a C compiler.
+Use Linux amd64, Git, Make and Go (module minimum 1.25, preferred toolchain 1.26.3). Local validation uses Python 3.9+ with pidfd support for development checks and a Python child-process fixture. Race tests also need a C compiler.
 
 ```sh
 git clone --branch mikoshi https://github.com/redxzeta/VRAMancer.git
@@ -136,7 +138,9 @@ Put one assignment in the root-only credentials file, `VRAMANCER_API_KEY=<random
 
 ## Local maintenance
 
-Run `make check` for vet and uncached tests, `make race` for focused concurrency checks and `make build` for the Linux amd64 binary. Use `go test -run '^$' -bench BenchmarkAudit -benchmem ./internal/scheduler` to measure queue and planning overhead. Run `make notices` after changing dependencies. Review runtime and dependency changes deliberately. Releases and upstream synchronization are manual.
+Use `make context` for a local checkout summary and `make help` for available commands. `make verify` checks prerequisites, documentation references, vet, uncached tests and focused race tests, then builds the binary and runs an isolated simulation twice. It requires no model files or GPU. `make bench` measures planning and queue costs separately.
+
+See [development recipes](docs/development.md), [safety invariants](docs/invariants.md) and the [JSON troubleshooting guide](docs/troubleshooting.md). Run `make notices` after changing dependencies. Review runtime and dependency changes deliberately. Releases and upstream synchronization are manual.
 
 This fork changes the module, executable, service, configuration and state locations, environment variables, API headers, metrics prefix and authentication requirements. Start with the new example and a fresh state directory. The standalone bench and profile commands were removed. The scheduler learns profiles during managed operation.
 

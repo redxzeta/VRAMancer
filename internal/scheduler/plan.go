@@ -607,6 +607,9 @@ func (s *Scheduler) buildState() State {
 		Fresh:       s.fresh(),
 		Ownership:   s.ownership(),
 	}
+	if now.Before(s.oomUntil) {
+		st.GPU.OOMCooldownUntil = s.oomUntil
+	}
 	st.Healthy = !s.shuttingDown && st.GPU.Fresh && s.reconciled && s.committedMB() <= s.budgetMB() && !now.Before(s.oomUntil) && st.GPU.Ownership != "quarantined"
 	st.GPU.Processes = s.gpuProcesses()
 	for _, e := range s.res.All() {

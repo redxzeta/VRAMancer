@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,5 +54,31 @@ esac
 	t.Setenv("TEST_UUID", uuid+"\n"+uuid)
 	if _, _, err := buildBackends(cfg, nil); err == nil {
 		t.Fatal("ambiguous selection accepted")
+	}
+}
+
+func TestStatusResponse(t *testing.T) {
+	const stopped = `{"mode":"stopped","healthy":false}`
+	for _, tc := range []struct {
+		code  int
+		body  string
+		valid bool
+	}{
+		{502, stopped, false},
+		{200, `{"error":"private"}`, false},
+		{200, `{"mode":"idle","now":"private"}`, false},
+		{200, `{"mode":"idle","now":"2026-01-01T12:00:00Z","gpu":{"ownership":"telemetry unavailable"}}`, true},
+		{200, stopped, true},
+		{200, stopped + strings.Repeat(" ", 4<<20), false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.code)
+			w.Write([]byte(tc.body))
+		}))
+		_, raw, err := fetchState(srv.Listener.Addr().String())
+		srv.Close()
+		if (err == nil) != tc.valid || (raw != nil) != tc.valid || err != nil && strings.Contains(err.Error(), "private") {
+			t.Fatal("unexpected status result", tc.code, err)
+		}
 	}
 }

@@ -33,6 +33,9 @@ type GPUState struct {
 	SnapshotAt  time.Time `json:"snapshot_at"`
 	Fresh       bool      `json:"fresh"`
 	Ownership   string    `json:"ownership"`
+
+	// The cold-start hold can outlast a telemetry failure or quarantine.
+	OOMCooldownUntil time.Time `json:"oom_cooldown_until,omitzero"`
 	// Processes is every process in the latest snapshot, largest first.
 	// Always an array in JSON, [] rather than null when there are none.
 	Processes []GPUProcess `json:"processes"`

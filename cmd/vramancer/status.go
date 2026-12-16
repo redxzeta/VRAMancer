@@ -52,7 +52,7 @@ func cmdStatus(args []string) error {
 	for {
 		st, raw, err := fetchState(*addr)
 		if err != nil {
-			if !*watch {
+			if !*watch || *asJSON {
 				return err
 			}
 			fmt.Printf("\033[H\033[2J%svramancer at %s not reachable:%s %v\n", pal.red, *addr, pal.reset, err)
@@ -94,13 +94,25 @@ func fetchState(addr string) (scheduler.State, []byte, error) {
 		return scheduler.State{}, nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode != http.StatusOK {
+		return scheduler.State{}, nil, fmt.Errorf("admin state returned HTTP %d", resp.StatusCode)
+	}
+	const limit = 4 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return scheduler.State{}, nil, err
 	}
+	if len(raw) > limit {
+		return scheduler.State{}, nil, fmt.Errorf("admin state exceeds %d bytes", limit)
+	}
 	var st scheduler.State
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return scheduler.State{}, nil, err
+		return scheduler.State{}, nil, fmt.Errorf("invalid admin state JSON")
+	}
+	// A stopped scheduler can only supply a partial snapshot.
+	inactive := st.Mode == "stopped" || st.Mode == "no scheduler"
+	if st.Mode == "" || (!inactive && (st.Now.IsZero() || st.GPU.Ownership == "")) {
+		return scheduler.State{}, nil, fmt.Errorf("incomplete admin state")
 	}
 	return st, raw, nil
 }

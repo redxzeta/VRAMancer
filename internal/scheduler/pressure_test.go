@@ -82,9 +82,15 @@ func TestOOMTargetsReporter(t *testing.T) {
 	if h.resident("b") == nil || len(h.events(EvOOM)) != 1 {
 		t.Fatal(h.dump())
 	}
+	if got := h.s.State().GPU.OOMCooldownUntil; !got.Equal(h.clock.Now().Add(oomHold)) {
+		t.Fatalf("wrong cooldown deadline %v", got)
+	}
 	c := h.submit(job.Interactive, "c", 1)
 	h.eventually(queuedReason("out of memory"), "all classes held")
 	h.clock.Advance(oomHold + time.Second)
+	if !h.s.State().GPU.OOMCooldownUntil.IsZero() {
+		t.Fatal("expired cooldown still shown")
+	}
 	if err := h.runToCompletion(c, wait); err != nil {
 		t.Fatal(err)
 	}

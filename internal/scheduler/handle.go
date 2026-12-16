@@ -43,7 +43,11 @@ var (
 
 // Handle is the API layer's side of a submitted job.
 //
-// Usage pattern:
+// Done can race with a buffered grant. On failure, return buffered
+// grants as failed steps and cancel active requests. Each delivered grant
+// still needs a StepDone, even if the job already has a terminal outcome.
+//
+// Normal completion:
 //
 //	h, _ := sched.Submit(j)
 //	for {
