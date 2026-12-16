@@ -1,7 +1,7 @@
 // Package model holds the static description of a model variant (Spec) and
 // the measured, persisted facts about it on this machine (Profile).
 //
-// A "model" for GridCore is a variant with launch args, not a file: VRAM and
+// A "model" for VRAMancer is a variant with launch args, not a file: VRAM and
 // load time depend on (path, ctx, parallel, args, runtime binary, GPU).
 package model
 
@@ -9,16 +9,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strings"
+	"syscall"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
+	"github.com/redxzeta/VRAMancer/internal/config"
 )
 
 // Spec is the scheduler's immutable view of a configured model.
 type Spec struct {
 	ID          string
-	Runtime     string // runtime name in config (e.g. "llamacpp", "llamacpp-hip")
+	Runtime     string // runtime name in config (e.g. "llamacpp")
 	RuntimeType string // adapter type (config.RuntimeLlamaCpp | config.RuntimeSimulation)
 
 	Path         string
@@ -36,10 +38,8 @@ type Spec struct {
 	Pinned  bool
 	Preload bool
 
-	// Unified is set when the device shares RAM with the host (Apple
-	// Silicon): the model's CPU-side memory then counts too, and llama.cpp
-	// loads without mmap.
-	Unified bool
+	binary, artifacts string
+	estimate          Estimate
 
 	// Simulation knobs.
 	SimulatedVRAMMB int
@@ -64,10 +64,11 @@ func FromConfig(cfg *config.Config) map[string]*Spec {
 			Aliases:         append([]string(nil), m.Aliases...),
 			Pinned:          m.Pinned,
 			Preload:         m.Preload,
-			Unified:         cfg.GPU.Unified(),
+			binary:          cfg.Runtimes[m.Runtime].Binary,
 			SimulatedVRAMMB: m.SimulatedVRAMMB,
 			SimulatedLoad:   m.SimulatedLoad,
 		}
+		out[id].artifacts = out[id].identity()
 	}
 	return out
 }
@@ -95,7 +96,7 @@ func (s *Spec) ProfileKey(runtimeID, gpuName string) string {
 	parts := []string{
 		// Older schemas omitted runtime defaults or sorted model arguments;
 		// their launch settings cannot be reconstructed safely.
-		"profile-v3",
+		"profile-v4", s.ID, s.artifacts, strings.Join(s.Capabilities, "\x00"), fmt.Sprint(s.SimulatedVRAMMB),
 		s.RuntimeType, path, s.MMProj,
 		fmt.Sprint(s.Ctx), fmt.Sprint(s.Parallel),
 		strings.Join(s.DefaultArgs, "\x00"),
@@ -103,11 +104,43 @@ func (s *Spec) ProfileKey(runtimeID, gpuName string) string {
 		runtimeID, gpuName,
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x01")))
-	return hex.EncodeToString(sum[:8])
+	return hex.EncodeToString(sum[:16])
 }
 
 // EstimateVRAMMB is the pre-measurement admission size. See EstimateVRAM
 // for the breakdown.
 func (s *Spec) EstimateVRAMMB() int {
+	if s.estimate.Method != "" {
+		return s.estimate.TotalMB
+	}
 	return EstimateVRAM(s).TotalMB
+}
+
+func (s *Spec) LaunchArgs() []string {
+	return append(append([]string(nil), s.DefaultArgs...), s.Args...)
+}
+
+// Detect replacement even if the size and mtime are preserved. Read only
+// metadata, never hash gigabytes of weights on the scheduling path.
+func (s *Spec) identity() string {
+	if s.RuntimeType == config.RuntimeSimulation {
+		return "simulation"
+	}
+	var b strings.Builder
+	for _, p := range []string{s.Path, s.MMProj, s.binary} {
+		if p == "" {
+			continue
+		}
+		st, err := os.Stat(p)
+		if err != nil || !st.Mode().IsRegular() {
+			return ""
+		}
+		stat := st.Sys().(*syscall.Stat_t)
+		fmt.Fprintf(&b, "%q:%d:%d:%d:%d:%v;", p, stat.Dev, stat.Ino, st.Size(), st.ModTime().UnixNano(), stat.Ctim)
+	}
+	return b.String()
+}
+
+func (s *Spec) Unchanged() bool {
+	return s.binary == "" || s.artifacts != "" && s.artifacts == s.identity()
 }

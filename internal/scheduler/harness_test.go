@@ -11,13 +11,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	gpusim "github.com/w512/gridcore/internal/gpu/simulation"
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/metrics"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/runtime"
-	rtsim "github.com/w512/gridcore/internal/runtime/simulation"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	gpusim "github.com/redxzeta/VRAMancer/internal/gpu/simulation"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/metrics"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/runtime"
+	rtsim "github.com/redxzeta/VRAMancer/internal/runtime/simulation"
 )
 
 // testClock lets tests move policy time (hot_ttl, idle window, deadlines)
@@ -121,7 +121,7 @@ func newHarnessWith(t *testing.T, totalMB int, models, extraPolicy string, setup
 		t.Fatalf("config: %v\n%s", err, src)
 	}
 	gpu := gpusim.New("Simulated GPU", totalMB)
-	rt := rtsim.New("sim", gpu)
+	rt := rtsim.New(gpu)
 	rt.RequestDelay = time.Millisecond
 	for _, configure := range setup {
 		configure(gpu, rt)
@@ -311,7 +311,7 @@ func (h *harness) dump() string {
 type testLogWriter struct{ t *testing.T }
 
 func (w testLogWriter) Write(p []byte) (int, error) {
-	if os.Getenv("GRIDCORE_TEST_LOG") != "" {
+	if os.Getenv("VRAMANCER_TEST_LOG") != "" {
 		w.t.Log(strings.TrimSpace(string(p)))
 	}
 	return len(p), nil

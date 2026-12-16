@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/w512/gridcore/internal/gguf/gguftest"
+	"github.com/redxzeta/VRAMancer/internal/gguf/gguftest"
 )
 
 func TestParseRoundTrip(t *testing.T) {

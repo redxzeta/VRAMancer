@@ -5,17 +5,17 @@ import (
 	"os"
 	"strings"
 
-	"github.com/w512/gridcore/internal/gguf"
+	"github.com/redxzeta/VRAMancer/internal/gguf"
 )
 
 // Estimate is a pre-measurement VRAM prediction with its breakdown, so
-// `gridcore models --explain` and error messages can show where the number
+// `vramancer models --explain` and error messages can show where the number
 // comes from.
 type Estimate struct {
 	TotalMB       int
 	WeightsMB     int // tensors that live in VRAM (embedding tables excluded)
 	EmbedMB       int // token / per-layer embeddings kept in host memory
-	HostWeightsMB int // weights kept on the CPU by -ngl / --cpu-moe / -ot
+	HostWeightsMB int // weights kept on the CPU by -ngl / --cpu-moe
 	KVMB          int
 	MMProjMB      int
 	OverheadMB    int // CUDA context + compute/logit buffers
@@ -23,19 +23,49 @@ type Estimate struct {
 	Notes         []string
 }
 
-// EstimateVRAM predicts sp's footprint. It reads the GGUF header when
-// possible and falls back to the file-size heuristic otherwise.
+// Prepare estimates all variants before the event loop starts. Share parsed
+// headers for the same file, then discard them once estimates are frozen.
+func Prepare(specs map[string]*Spec) error {
+	headers := map[string]*gguf.File{}
+	for _, sp := range specs {
+		if sp.RuntimeType == "simulation" {
+			sp.estimate = EstimateVRAM(sp)
+			continue
+		}
+		f := headers[sp.Path]
+		if f == nil {
+			var err error
+			f, err = gguf.Read(sp.Path)
+			if err != nil {
+				return fmt.Errorf("model %s: %w", sp.ID, err)
+			}
+			headers[sp.Path] = f
+		}
+		e, err := estimateFromGGUF(sp, f)
+		if err != nil {
+			return fmt.Errorf("model %s: %w", sp.ID, err)
+		}
+		if !sp.Unchanged() {
+			return fmt.Errorf("model %s: missing or changed launch files", sp.ID)
+		}
+		sp.estimate = e
+	}
+	return nil
+}
+
 func EstimateVRAM(sp *Spec) Estimate {
 	if sp.RuntimeType == "simulation" {
 		return Estimate{TotalMB: sp.SimulatedVRAMMB, Method: "simulation"}
 	}
-	est, err := estimateFromGGUF(sp)
+	f, err := gguf.Read(sp.Path)
 	if err == nil {
-		return est
+		var est Estimate
+		est, err = estimateFromGGUF(sp, f)
+		if err == nil {
+			return est
+		}
 	}
-	fb := estimateFromFileSize(sp)
-	fb.Notes = append(fb.Notes, "gguf header unreadable: "+err.Error())
-	return fb
+	return Estimate{Method: "unknown", Notes: []string{err.Error()}}
 }
 
 const (
@@ -44,16 +74,16 @@ const (
 	nUbatch       = 512 // llama-server default; logits buffer is n_ubatch x vocab x f32
 	swaPad        = 512 // llama.cpp pads the SWA cache by about n_ubatch tokens
 	mmprojBufMB   = 256 // vision/audio encoder compute buffers
-	hostComputeMB = 32  // CPU compute buffer, counted on unified memory (24-40 MB measured)
-	// Metal compute buffer (160-170 MB for gemma4 at 16K) plus the
-	// IOAccelerator allocations of a process (~86 MB).
-	metalOverheadMB = 256
 )
 
-func estimateFromGGUF(sp *Spec) (Estimate, error) {
-	f, err := gguf.Read(sp.Path)
-	if err != nil {
-		return Estimate{}, err
+func mib(n uint64) int { return int((n + mb - 1) / mb) }
+
+func estimateFromGGUF(sp *Spec, f *gguf.File) (Estimate, error) {
+	if f.Arch() == "" || len(f.Tensors) == 0 || sp.Ctx <= 0 || sp.Parallel <= 0 {
+		return Estimate{}, fmt.Errorf("missing model metadata")
+	}
+	if count, _ := f.Uint("split.count"); count > 1 {
+		return Estimate{}, fmt.Errorf("split models unsupported")
 	}
 	var e Estimate
 	e.Method = "gguf:" + f.Arch()
@@ -61,13 +91,19 @@ func estimateFromGGUF(sp *Spec) (Estimate, error) {
 	// Layer layout. block_count may include multi-token-prediction blocks
 	// (nextn_predict_layers) that llama.cpp never loads.
 	nLayerAll64, _ := f.Uint("block_count")
+	if nLayerAll64 == 0 || nLayerAll64 > 4096 {
+		return Estimate{}, fmt.Errorf("invalid block count")
+	}
 	nLayerAll := int(nLayerAll64)
 	nLayer := nLayerAll
-	if mtp, ok := f.Uint("nextn_predict_layers"); ok && int(mtp) < nLayerAll {
+	if mtp, ok := f.Uint("nextn_predict_layers"); ok && mtp > 0 {
+		if mtp >= nLayerAll64 {
+			return Estimate{}, fmt.Errorf("invalid MTP block count")
+		}
 		nLayer = nLayerAll - int(mtp)
 		e.Notes = append(e.Notes, fmt.Sprintf("%d MTP block(s) not loaded", mtp))
 	}
-	pl := parsePlacement(sp.Args)
+	pl := parsePlacement(sp.LaunchArgs())
 	e.Notes = append(e.Notes, pl.notes...)
 	firstGPU, outputOnGPU := pl.firstGPUBlock(nLayerAll)
 	if firstGPU > nLayer {
@@ -79,8 +115,7 @@ func estimateFromGGUF(sp *Spec) (Estimate, error) {
 	// per_layer_token_embd is read lazily). Exception: models with tied
 	// embeddings (no output.weight) duplicate token_embd onto the GPU as the
 	// output projection, so it counts. Then the offload flags: blocks below
-	// -ngl, routed experts under --cpu-moe / --n-cpu-moe and anything an -ot
-	// rule pins to CPU stay on the host.
+	// -ngl, routed experts under --cpu-moe / --n-cpu-moe stay on the host.
 	_, hasOutput := f.Tensor("output.weight")
 	encoder := isEncoder(f)
 	tied := !hasOutput && !encoder
@@ -88,7 +123,7 @@ func estimateFromGGUF(sp *Spec) (Estimate, error) {
 		e.Notes = append(e.Notes, "tied embeddings: token_embd counted in VRAM")
 	}
 	var vocab uint64
-	var tiedMB int // token_embd of a tied model: on the GPU as output, and kept on the host as input too
+	var weights, host, embed uint64
 	var hostBlocks, hostExpertBlocks int
 	seenHostBlock := map[int]bool{}
 	seenExpertBlock := map[int]bool{}
@@ -97,15 +132,17 @@ func estimateFromGGUF(sp *Spec) (Estimate, error) {
 		if t.Name == "token_embd.weight" && len(t.Dims) == 2 {
 			vocab = t.Dims[1]
 		}
-		if tied && t.Name == "token_embd.weight" {
-			tiedMB = int(b / mb)
+		if b == 0 || b > 1<<43 || weights+host+embed > 1<<43 {
+			return Estimate{}, fmt.Errorf("unsupported tensor size or type")
 		}
 		if isHostEmbedding(t.Name) && !(tied && t.Name == "token_embd.weight") {
-			e.EmbedMB += int(b / mb)
+			embed += b
 			continue
 		}
 		blk, isBlock := blockIndex(t.Name)
 		switch {
+		case isBlock && blk >= nLayerAll:
+			return Estimate{}, fmt.Errorf("block index exceeds block count")
 		case isBlock && blk >= nLayer:
 			continue // MTP block: not loaded anywhere
 		case isBlock && blk < firstGPU:
@@ -113,21 +150,20 @@ func estimateFromGGUF(sp *Spec) (Estimate, error) {
 				seenHostBlock[blk] = true
 				hostBlocks++
 			}
-			e.HostWeightsMB += int(b / mb)
+			host += b
 		case isBlock && isExpertTensor(t.Name) && pl.expertsOnCPU(blk):
 			if !seenExpertBlock[blk] {
 				seenExpertBlock[blk] = true
 				hostExpertBlocks++
 			}
-			e.HostWeightsMB += int(b / mb)
+			host += b
 		case !isBlock && !outputOnGPU && !isMMProjTensor(t.Name):
-			e.HostWeightsMB += int(b / mb)
-		case pl.overriddenToCPU(t.Name):
-			e.HostWeightsMB += int(b / mb)
+			host += b
 		default:
-			e.WeightsMB += int(b / mb)
+			weights += b
 		}
 	}
+	e.WeightsMB, e.HostWeightsMB, e.EmbedMB = mib(weights), mib(host), mib(embed)
 	if hostBlocks > 0 {
 		e.Notes = append(e.Notes, fmt.Sprintf("-ngl: %d block(s) + their KV on host", hostBlocks))
 	}
@@ -136,9 +172,6 @@ func estimateFromGGUF(sp *Spec) (Estimate, error) {
 	}
 	if hostExpertBlocks > 0 {
 		e.Notes = append(e.Notes, fmt.Sprintf("experts of %d block(s) on host", hostExpertBlocks))
-	}
-	if len(pl.cpuPatterns) > 0 && hostExpertBlocks == 0 && hostBlocks == 0 && e.HostWeightsMB > 0 {
-		e.Notes = append(e.Notes, "-ot: tensors pinned to CPU")
 	}
 	if vocab == 0 {
 		if v, ok := f.Uint("vocab_size"); ok {
@@ -151,41 +184,26 @@ func estimateFromGGUF(sp *Spec) (Estimate, error) {
 
 	// KV cache: only for the blocks that live on the GPU.
 	kvBytes, notes := kvCacheBytes(f, sp, nLayer, firstGPU)
-	e.KVMB = int(kvBytes / mb)
+	if kvBytes > 1<<43 || vocab > 1<<28 {
+		return Estimate{}, fmt.Errorf("invalid KV or vocab metadata")
+	}
+	e.KVMB = mib(kvBytes)
 	e.Notes = append(e.Notes, notes...)
 
 	// Multimodal projector: fully resident plus encoder buffers.
 	if sp.MMProj != "" {
 		if st, err := os.Stat(sp.MMProj); err == nil {
-			e.MMProjMB = int(st.Size()/mb) + mmprojBufMB
+			e.MMProjMB = mib(uint64(st.Size())) + mmprojBufMB
 		} else {
-			e.Notes = append(e.Notes, "mmproj not found: "+err.Error())
+			return Estimate{}, err
 		}
 	}
 
 	e.OverheadMB = cudaContextMB
 	if !encoder && outputOnGPU {
-		e.OverheadMB += int(uint64(nUbatch) * vocab * 4 / mb) // logits
+		e.OverheadMB += mib(uint64(nUbatch) * vocab * 4) // logits
 	}
 	e.TotalMB = e.WeightsMB + e.KVMB + e.MMProjMB + e.OverheadMB
-	if sp.Unified {
-		// One pool of RAM: what stays on the host costs as much as what
-		// goes to the GPU, so the estimate is the process footprint.
-		// Calibrated on an M4 Pro, llama.cpp b11146, --load-mode none
-		// (gemma4 12B / E4B / E2B: -2..+4 %): the host keeps the
-		// embeddings, a tied model's input copy of token_embd and a small
-		// compute buffer; Metal needs no CUDA context and its compute
-		// buffer replaces the logits buffer.
-		if !encoder && outputOnGPU {
-			e.OverheadMB = metalOverheadMB
-		}
-		host := e.EmbedMB + tiedMB + e.HostWeightsMB + hostComputeMB
-		e.TotalMB = e.WeightsMB + e.KVMB + e.MMProjMB + e.OverheadMB + host
-		e.Notes = append(e.Notes, fmt.Sprintf("unified memory: host side %d MB counts", host))
-		if e.HostWeightsMB > 0 {
-			e.Notes = append(e.Notes, "-ngl / --cpu-moe / -ot save no memory on unified memory")
-		}
-	}
 	return e, nil
 }
 
@@ -232,10 +250,7 @@ func kvCacheBytes(f *gguf.File, sp *Spec, n, firstGPU int) (uint64, []string) {
 		}
 	}
 	if len(kvHeads) < n {
-		last := kvHeads[len(kvHeads)-1]
-		for len(kvHeads) < n {
-			kvHeads = append(kvHeads, last)
-		}
+		return ^uint64(0), nil
 	}
 	keyLen, ok := f.Uint("attention.key_length")
 	if !ok && headCount > 0 {
@@ -267,13 +282,7 @@ func kvCacheBytes(f *gguf.File, sp *Spec, n, firstGPU int) (uint64, []string) {
 				swa[i] = uint64(i+1)%period != 0
 			}
 		} else {
-			// Window declared but no pattern: assume all layers use it
-			// (Mistral-style). Pessimistic if wrong? No — optimistic, so
-			// note it.
-			for i := range swa {
-				swa[i] = true
-			}
-			notes = append(notes, "sliding window without layer pattern; assuming all layers windowed")
+			notes = append(notes, "unknown sliding window pattern; reserving full context")
 		}
 	}
 	nSWA, _ := f.Uint("attention.sliding_window")
@@ -282,7 +291,10 @@ func kvCacheBytes(f *gguf.File, sp *Spec, n, firstGPU int) (uint64, []string) {
 	shared, _ := f.Uint("attention.shared_kv_layers")    // Gemma 4: last N layers reuse KV
 	fullInterval, _ := f.Uint("full_attention_interval") // Qwen3.5 / Qwen3-Next hybrid
 
-	bytesK, bytesV := cacheTypeBytes(sp.Args)
+	if shared >= nLayer || fullInterval > nLayer || keyLen == 0 || valLen == 0 || keyLenSWA == 0 || valLenSWA == 0 {
+		return ^uint64(0), nil
+	}
+	bytesK, bytesV := cacheTypeBytes(sp.LaunchArgs())
 	var total float64
 	var recurrent int
 	for i := firstGPU; i < n; i++ {
@@ -294,7 +306,7 @@ func kvCacheBytes(f *gguf.File, sp *Spec, n, firstGPU int) (uint64, []string) {
 			continue
 		}
 		if kvHeads[i] == 0 {
-			continue
+			return ^uint64(0), nil
 		}
 		tokens := ctx
 		kl, vl := keyLen, valLen
@@ -314,8 +326,14 @@ func kvCacheBytes(f *gguf.File, sp *Spec, n, firstGPU int) (uint64, []string) {
 		inner, _ := f.Uint("ssm.inner_size")
 		state, _ := f.Uint("ssm.state_size")
 		conv, _ := f.Uint("ssm.conv_kernel")
-		perLayerSlot := float64(inner*state*4) + float64(inner*conv*4)
+		if inner == 0 || state == 0 || conv == 0 {
+			return ^uint64(0), nil
+		}
+		perLayerSlot := float64(inner) * 4 * (float64(state) + float64(conv))
 		total += perLayerSlot * float64(recurrent) * float64(sp.Parallel)
+	}
+	if total > 1<<43 {
+		return ^uint64(0), nil
 	}
 	return uint64(total), notes
 }
@@ -350,29 +368,6 @@ func cacheTypeBytes(args []string) (k, v float64) {
 		}
 	}
 	return k, v
-}
-
-// estimateFromFileSize is the pre-GGUF heuristic, kept as a fallback.
-func estimateFromFileSize(sp *Spec) Estimate {
-	e := Estimate{Method: "filesize"}
-	var weights int64
-	if st, err := os.Stat(sp.Path); err == nil {
-		weights = st.Size()
-	}
-	if sp.MMProj != "" {
-		if st, err := os.Stat(sp.MMProj); err == nil {
-			weights += st.Size()
-		}
-	}
-	if weights == 0 {
-		e.Notes = append(e.Notes, "model file not found; no estimate")
-		return e
-	}
-	e.WeightsMB = int(float64(weights) * 1.10 / mb)
-	kvPerTok := max(float64(weights)/60000.0, 64*1024)
-	e.KVMB = int(kvPerTok * float64(sp.Ctx) / mb)
-	e.TotalMB = e.WeightsMB + e.KVMB
-	return e
 }
 
 // String renders the breakdown on one line.

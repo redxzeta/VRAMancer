@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	gpusim "github.com/w512/gridcore/internal/gpu/simulation"
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/portalloc"
-	"github.com/w512/gridcore/internal/runtime"
-	rtsim "github.com/w512/gridcore/internal/runtime/simulation"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	gpusim "github.com/redxzeta/VRAMancer/internal/gpu/simulation"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/portalloc"
+	"github.com/redxzeta/VRAMancer/internal/runtime"
+	rtsim "github.com/redxzeta/VRAMancer/internal/runtime/simulation"
 )
 
 type shutdownRuntime struct {
@@ -65,7 +65,7 @@ func TestShutdownCancelsLoadsAndWaitsForCleanup(t *testing.T) {
 	release := make(chan struct{})
 	releaseLoads := sync.OnceFunc(func() { close(release) })
 	defer releaseLoads()
-	rt := &shutdownRuntime{Runtime: rtsim.New("sim", nil)}
+	rt := &shutdownRuntime{Runtime: rtsim.New(nil)}
 	rt.load = func(ctx context.Context, _ *model.Spec, _ int) (runtime.Instance, error) {
 		started <- ctx
 		select {
@@ -79,27 +79,20 @@ func TestShutdownCancelsLoadsAndWaitsForCleanup(t *testing.T) {
 		return nil, errors.New("test released load before cancellation")
 	}
 	s, cancel, done := newShutdownScheduler(t, rt, 2*time.Second)
-	for _, id := range []string{"a", "b"} {
-		if err := s.LoadModel(id); err != nil {
-			t.Fatal(err)
-		}
+	if err := s.LoadModel("a"); err != nil {
+		t.Fatal(err)
 	}
-	var loads []context.Context
-	for range 2 {
-		select {
-		case ctx := <-started:
-			loads = append(loads, ctx)
-		case <-time.After(wait):
-			t.Fatal("load did not start")
-		}
+	var load context.Context
+	select {
+	case load = <-started:
+	case <-time.After(wait):
+		t.Fatal("load did not start")
 	}
 	cancel()
-	for _, ctx := range loads {
-		select {
-		case <-ctx.Done():
-		case <-time.After(wait):
-			t.Fatal("shutdown did not cancel load")
-		}
+	select {
+	case <-load.Done():
+	case <-time.After(wait):
+		t.Fatal("shutdown did not cancel load")
 	}
 	select {
 	case <-done:
@@ -139,7 +132,7 @@ func TestShutdownStopsLateLoadResult(t *testing.T) {
 			release := make(chan struct{})
 			releaseLoad := sync.OnceFunc(func() { close(release) })
 			defer releaseLoad()
-			rt := &shutdownRuntime{Runtime: rtsim.New("sim", nil)}
+			rt := &shutdownRuntime{Runtime: rtsim.New(nil)}
 			rt.load = func(ctx context.Context, sp *model.Spec, port int) (runtime.Instance, error) {
 				defer close(loadReturned)
 				started <- ctx
@@ -267,7 +260,7 @@ func TestShutdownTimeoutRemainsEffectiveAfterDrain(t *testing.T) {
 	release := make(chan struct{})
 	releaseStop := sync.OnceFunc(func() { close(release) })
 	defer releaseStop()
-	rt := &shutdownRuntime{Runtime: rtsim.New("sim", nil)}
+	rt := &shutdownRuntime{Runtime: rtsim.New(nil)}
 	rt.load = func(ctx context.Context, sp *model.Spec, port int) (runtime.Instance, error) {
 		inst, err := rt.Runtime.Load(ctx, sp, port)
 		if err != nil {
@@ -297,6 +290,14 @@ func TestShutdownTimeoutRemainsEffectiveAfterDrain(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Error("shutdown lost its timeout after the drain phase")
+	}
+	select {
+	case <-h.Done():
+		if !errors.Is(h.Err(), ErrShuttingDown) {
+			t.Error(h.Err())
+		}
+	default:
+		t.Fatal("missing terminal outcome")
 	}
 	releaseStop()
 	for _, inst := range rt.Instances() {

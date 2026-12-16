@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/w512/gridcore/internal/scheduler"
+	"github.com/redxzeta/VRAMancer/internal/scheduler"
 )
 
 // ANSI styling for the dashboard. Disabled with --no-color, NO_COLOR, or
@@ -28,14 +28,17 @@ var ansi = palette{
 
 func cmdStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
-	addr := fs.String("addr", envOr("GRIDCORE_ADDR", "127.0.0.1:8080"), "gridcore address")
+	addr := fs.String("addr", envOr("VRAMANCER_ADDR", "127.0.0.1:8081"), "vramancer address")
 	asJSON := fs.Bool("json", false, "print raw JSON")
 	watch := fs.Bool("watch", false, "refresh continuously")
-	interval := fs.Duration("interval", 500*time.Millisecond, "refresh interval with --watch")
+	interval := fs.Duration("interval", 2*time.Second, "refresh interval with --watch")
 	noColor := fs.Bool("no-color", false, "disable colors")
 	events := fs.Int("events", 12, "number of recent events to show")
 	_ = fs.Parse(args)
 
+	if *interval < 100*time.Millisecond || *events < 0 {
+		return fmt.Errorf("invalid interval or event count")
+	}
 	pal := ansi
 	if *noColor || os.Getenv("NO_COLOR") != "" || !isTerminal(os.Stdout) {
 		pal = mono
@@ -52,7 +55,7 @@ func cmdStatus(args []string) error {
 			if !*watch {
 				return err
 			}
-			fmt.Printf("\033[H\033[2J%sgridcore at %s not reachable:%s %v\n", pal.red, *addr, pal.reset, err)
+			fmt.Printf("\033[H\033[2J%svramancer at %s not reachable:%s %v\n", pal.red, *addr, pal.reset, err)
 			time.Sleep(*interval)
 			continue
 		}
@@ -85,12 +88,13 @@ func cmdStatus(args []string) error {
 }
 
 func fetchState(addr string) (scheduler.State, []byte, error) {
-	resp, err := http.Get("http://" + addr + "/admin/state")
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Get("http://" + addr + "/admin/state")
 	if err != nil {
 		return scheduler.State{}, nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return scheduler.State{}, nil, err
 	}
@@ -113,10 +117,11 @@ func renderState(st scheduler.State, p palette, maxEvents int) string {
 	if mode == "interactive" {
 		modeCol = p.magenta
 	}
-	w("%sgridcore%s  %s  %s%s%s\n", p.bold, p.reset, st.Now.Local().Format("15:04:05"), modeCol, strings.ToUpper(mode), p.reset)
+	w("%svramancer%s  %s  %s%s%s\n", p.bold, p.reset, st.Now.Local().Format("15:04:05"), modeCol, strings.ToUpper(mode), p.reset)
 
 	// GPU line
 	g := st.GPU
+	w("GPU ownership %s · fresh %t · healthy %t\n", g.Ownership, g.Fresh, st.Healthy)
 	if g.TotalMB > 0 {
 		used := g.CommittedMB
 		pressure := false
@@ -125,24 +130,15 @@ func renderState(st scheduler.State, p palette, maxEvents int) string {
 				pressure = true
 			}
 		}
-		w("%s%-27s%s %s %s / %s GB", p.bold, trunc(g.Name, 27), p.reset, gaugeBar(used, g.BudgetMB, 30, pressure, p), gb(used), gb(g.BudgetMB))
+		w("%s%-27s%s %s %s / %s GiB", p.bold, trunc(g.Name, 27), p.reset, gaugeBar(used, g.BudgetMB, 30, pressure, p), gb(used), gb(g.BudgetMB))
 		if g.UtilPct >= 0 {
 			w("  util %3d%%", g.UtilPct)
 		}
 		w("\n")
 		if g.ExternalMB > 64 {
-			w("%s%-27s external (not managed) %s GB%s\n", p.dim, "", gb(g.ExternalMB), p.reset)
+			w("%s%-27s external (not managed) %s GiB%s\n", p.dim, "", gb(g.ExternalMB), p.reset)
 		}
-		if g.MemoryKind == "unified" {
-			col := p.dim
-			switch g.Pressure {
-			case "warn":
-				col = p.yellow
-			case "critical":
-				col = p.red
-			}
-			w("%-27s %sunified memory · pressure %s%s%s · swap %s GB%s\n", "", p.dim, col, g.Pressure, p.dim, gb(g.SwapUsedMB), p.reset)
-		}
+
 	} else {
 		w("%sGPU: no snapshot yet%s\n", p.dim, p.reset)
 	}
@@ -185,7 +181,7 @@ func renderState(st scheduler.State, p palette, maxEvents int) string {
 		if r.Tier != "pinned" && r.EvictCost >= 0.05 {
 			cost = fmt.Sprintf("  %scost %.1f%s", p.dim, r.EvictCost, p.reset)
 		}
-		w("  %-16s %s%-8s%s %s%-6s%s %s %s%5s GB  slots %s%s\n",
+		w("  %-16s %s%-8s%s %s%-6s%s %s %s%5s GiB  slots %s%s\n",
 			trunc(r.ID, 16), stateCol, stateStr, p.reset, tierCol, r.Tier, p.reset,
 			modelBar(r.VRAMMB, g.BudgetMB, 20, tierCol, p), meas, gb(r.VRAMMB), slots, cost)
 	}

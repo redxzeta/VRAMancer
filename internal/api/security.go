@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/w512/gridcore/internal/config"
+	"github.com/redxzeta/VRAMancer/internal/config"
 )
 
 func allowedHosts(cfg config.Server) map[string]bool {

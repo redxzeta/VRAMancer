@@ -9,15 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	gpusim "github.com/w512/gridcore/internal/gpu/simulation"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/runtime"
-	rtsim "github.com/w512/gridcore/internal/runtime/simulation"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	gpusim "github.com/redxzeta/VRAMancer/internal/gpu/simulation"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/runtime"
+	rtsim "github.com/redxzeta/VRAMancer/internal/runtime/simulation"
 )
 
-// Neither runtime binds until both loads have started. A TCP probe alone
-// therefore cannot see the first load's port reservation.
 func TestOverlappingRuntimePorts(t *testing.T) {
 	lo := int(testPortBase.Add(20))
 	cfg, err := config.Parse([]byte(fmt.Sprintf(`
@@ -38,7 +36,7 @@ models:
 	releaseLoads := sync.OnceFunc(func() { close(release) })
 	runtimes := map[string]runtime.Runtime{}
 	for _, name := range []string{"first", "second"} {
-		rt := rtsim.New(name, mon)
+		rt := rtsim.New(mon)
 		runtimes[name] = &shutdownRuntime{Runtime: rt, load: func(ctx context.Context, sp *model.Spec, port int) (runtime.Instance, error) {
 			started <- port
 			select {
@@ -75,6 +73,8 @@ models:
 		select {
 		case port := <-started:
 			ports = append(ports, port)
+			releaseLoads()
+			(&harness{t: t, s: s}).eventually(func(st State) bool { return isReady(id)(st) && st.GPU.Ownership == "simulation" }, "load reconciled")
 		case <-time.After(wait):
 			t.Fatal("load did not start")
 		}

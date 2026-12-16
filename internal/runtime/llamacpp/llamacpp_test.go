@@ -1,9 +1,11 @@
 package llamacpp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,26 +15,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/runtime"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/runtime"
 )
 
 // stubServer is a tiny Python HTTP server standing in for llama-server. It
 // parses --port, optionally sleeps before becoming healthy (STUB_DELAY), can
 // exit immediately (STUB_CRASH) and ignores SIGTERM (STUB_IGNORE_TERM) so
-// the SIGKILL path is exercised. --help prints STUB_HELP. Like Metal on an
-// overcommitted Mac it can fail its warmup and still come up
+// the SIGKILL path is exercised. The stub can fail warmup
 // (STUB_WARMUP_OOM), or start failing STUB_OOM_AFTER seconds after start.
 const stubServer = `#!/usr/bin/env python3
 import http.server, os, signal, sys, threading, time
-OOM = "0.27.348586 E error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
+OOM = "0.27 E CUDA error: Insufficient Memory"
 def oom():
-    print("0.27.348578 E ggml_metal_synchronize: error: command buffer 0 failed with status 5", flush=True)
     print(OOM, flush=True)
-if "--help" in sys.argv:
-    print(os.environ.get("STUB_HELP", "-lm, --load-mode MODE\n-cram, --cache-ram N\n-ctxcp, --ctx-checkpoints, --swa-checkpoints N"))
-    sys.exit(0)
 port = int(sys.argv[sys.argv.index("--port") + 1])
 print("stub llama-server starting on", port, "args:", " ".join(sys.argv[1:]), flush=True)
 if os.environ.get("STUB_CRASH"):
@@ -60,11 +57,12 @@ srv.serve_forever()
 
 func writeStub(t *testing.T) string {
 	t.Helper()
-	if _, err := exec.LookPath("python3"); err != nil {
+	python, err := exec.LookPath("python3")
+	if err != nil {
 		t.Skip("python3 not available")
 	}
 	p := filepath.Join(t.TempDir(), "llama-server")
-	if err := os.WriteFile(p, []byte(stubServer), 0o755); err != nil {
+	if err := os.WriteFile(p, []byte(strings.Replace(stubServer, "/usr/bin/env python3", python, 1)), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -83,7 +81,7 @@ func freePort(t *testing.T) int {
 func newRT(t *testing.T, env ...string) (*Runtime, string) {
 	t.Helper()
 	logDir := filepath.Join(t.TempDir(), "logs")
-	rt := New("llamacpp", config.Runtime{
+	rt := New(config.Runtime{
 		Type: config.RuntimeLlamaCpp, Binary: writeStub(t),
 		LoadTimeout: 5 * time.Second, DefaultArgs: []string{"--flash-attn", "on"},
 	}, logDir)
@@ -94,7 +92,7 @@ func newRT(t *testing.T, env ...string) (*Runtime, string) {
 
 func spec() *model.Spec {
 	return &model.Spec{ID: "qwen3-14b", Runtime: "llamacpp", RuntimeType: config.RuntimeLlamaCpp,
-		Path: "/models/q.gguf", Capabilities: []string{"chat"}, Ctx: 8192, Parallel: 2, Args: []string{"--jinja"}}
+		Path: "/models/q.gguf", Capabilities: []string{"chat"}, Ctx: 8192, Parallel: 2, DefaultArgs: []string{"--flash-attn", "on"}, Args: []string{"--jinja"}}
 }
 
 func TestArgs(t *testing.T) {
@@ -132,38 +130,6 @@ func TestArgs(t *testing.T) {
 	}
 }
 
-func TestArgsUnifiedDefaults(t *testing.T) {
-	rt, _ := newRT(t)
-	sp := spec()
-	sp.Unified = true
-	got := strings.Join(rt.Args(sp, 1), " ")
-	for _, want := range []string{"--load-mode none", "--cache-ram 0", "--ctx-checkpoints 0"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("unified memory must get %q: %s", want, got)
-		}
-	}
-	if got := strings.Join(rt.Args(spec(), 1), " "); strings.Contains(got, "--load-mode") || strings.Contains(got, "--cache-ram") {
-		t.Errorf("dedicated GPUs keep llama.cpp's defaults: %s", got)
-	}
-	sp.Args = []string{"--load-mode", "mmap", "-cram", "2048"}
-	got = strings.Join(rt.Args(sp, 1), " ")
-	if strings.Count(got, "--load-mode") != 1 || strings.Contains(got, "--cache-ram") || !strings.Contains(got, "--ctx-checkpoints 0") {
-		t.Errorf("the user's choices must win, the rest still apply: %s", got)
-	}
-
-	old, _ := newRT(t, "STUB_HELP=--no-mmap   do not memory-map model")
-	sp.Args = nil
-	if got := strings.Join(old.Args(sp, 1), " "); !strings.Contains(got, "--no-mmap") || strings.Contains(got, "--load-mode") {
-		t.Errorf("builds before --load-mode get --no-mmap: %s", got)
-	}
-	neither, _ := newRT(t, "STUB_HELP=usage: llama-server [options]")
-	if got := strings.Join(neither.Args(sp, 1), " "); strings.Contains(got, "mmap") || strings.Contains(got, "load-mode") {
-		t.Errorf("a build with neither flag gets none: %s", got)
-	}
-}
-
-// On an overcommitted Mac the warmup fails but the server still answers
-// /health; the load must fail as OOM and leave no process behind.
 func TestLoadWarmupOOM(t *testing.T) {
 	rt, _ := newRT(t, "STUB_WARMUP_OOM=1")
 	_, err := rt.Load(context.Background(), spec(), freePort(t))
@@ -192,7 +158,7 @@ func TestInstanceCountsOOMs(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if rep.OOMs() != 1 {
-		t.Errorf("one Metal OOM (two log lines) should count once, got %d", rep.OOMs())
+		t.Errorf("one CUDA OOM should count once, got %d", rep.OOMs())
 	}
 }
 
@@ -214,7 +180,7 @@ func TestLoadHealthStop(t *testing.T) {
 	if err != nil || pgid != inst.PID() {
 		t.Errorf("pgid=%d pid=%d err=%v", pgid, inst.PID(), err)
 	}
-	logs, _ := filepath.Glob(filepath.Join(logDir, "qwen3-14b-*.log"))
+	logs, _ := filepath.Glob(filepath.Join(logDir, "qwen3-14b.log"))
 	if len(logs) != 1 {
 		t.Fatalf("expected one log file, got %v", logs)
 	}
@@ -264,7 +230,7 @@ func TestLoadCrashIncludesTail(t *testing.T) {
 		t.Errorf("tail should hold full output: %q", le.Tail())
 	}
 	if strings.Count(err.Error(), "\n") > 0 {
-		t.Errorf("Error() must be a single line for API clients: %q", err.Error())
+		t.Errorf("Error() must be a single line for diagnostics: %q", err.Error())
 	}
 	if le.OOM() {
 		t.Error("corrupt-file failure must not look like OOM")
@@ -354,7 +320,7 @@ func TestExternalDeathClosesDone(t *testing.T) {
 }
 
 func TestMissingBinary(t *testing.T) {
-	rt := New("llamacpp", config.Runtime{Binary: "/nonexistent/llama-server", LoadTimeout: time.Second}, "")
+	rt := New(config.Runtime{Binary: "/nonexistent/llama-server", LoadTimeout: time.Second}, "")
 	_, err := rt.Load(context.Background(), spec(), freePort(t))
 	if err == nil || !strings.Contains(err.Error(), "start") {
 		t.Fatalf("expected start error, got %v", err)
@@ -387,17 +353,28 @@ func TestRegistryReapsOrphans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pid := inst.PID()
-
-	// Simulate a GridCore crash: forget the instance object, reopen the
+	// Simulate a VRAMancer crash: forget the instance object, reopen the
 	// registry from disk and reap.
 	reg2, err := OpenRegistry(regPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reaped := reg2.ReapOrphans()
-	if len(reaped) != 1 || reaped[0].PID != pid || reaped[0].Model != "qwen3-14b" {
-		t.Fatalf("reaped = %+v", reaped)
+	if len(reg2.live) != 1 || reg2.live[inst.PID()].Model != spec().ID {
+		t.Fatal("missing registration")
+	}
+	record := reg2.live[inst.PID()]
+	wrong := record
+	wrong.ExeInode++
+	if wrong.matches() {
+		t.Fatal("accepted different executable")
+	}
+	wrong = record
+	wrong.Start = "0"
+	if wrong.matches() {
+		t.Fatal("accepted reused PID")
+	}
+	if err := reg2.Reconcile(); err != nil {
+		t.Fatal(err)
 	}
 	select {
 	case <-inst.Done():
@@ -405,7 +382,7 @@ func TestRegistryReapsOrphans(t *testing.T) {
 		t.Fatal("orphan not killed")
 	}
 	reg3, _ := OpenRegistry(regPath)
-	if got := reg3.ReapOrphans(); len(got) != 0 {
+	if got := reg3.live; len(got) != 0 {
 		t.Errorf("registry should be empty after reap, got %+v", got)
 	}
 
@@ -416,52 +393,55 @@ func TestRegistryReapsOrphans(t *testing.T) {
 	}
 	_ = inst2.Stop(context.Background())
 	reg4, _ := OpenRegistry(regPath)
-	if got := reg4.ReapOrphans(); len(got) != 0 {
+	if got := reg4.live; len(got) != 0 {
 		t.Errorf("stopped instance must not be in the registry, got %+v", got)
 	}
 }
 
-func TestLooksLikeOurs(t *testing.T) {
-	e := RegistryEntry{Binary: "/opt/llama.cpp/current/llama-server", Port: 41003}
-	cases := []struct {
-		argv []string
-		want bool
-	}{
-		{[]string{"/opt/llama.cpp/current/llama-server", "--model", "m.gguf", "--port", "41003"}, true},
-		{[]string{"/opt/llama.cpp/llama-b11060/llama-server", "--port=41003"}, true},   // symlink resolved by the kernel
-		{[]string{"/usr/bin/python3", "/tmp/x/llama-server", "--port", "41003"}, true}, // interpreter + script
-		{[]string{"/opt/llama.cpp/current/llama-server", "--port", "41004"}, false},    // other port
-		{[]string{"/usr/bin/firefox", "--port", "41003"}, false},                       // reused pid
-		{nil, false},
+func TestStateAndOrphanIdentity(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	lock, err := LockState(dir)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, c := range cases {
-		if got := looksLikeOurs(c.argv, e); got != c.want {
-			t.Errorf("looksLikeOurs(%v) = %v, want %v", c.argv, got, c.want)
-		}
+	defer lock.Close()
+	if other, err := LockState(dir); err == nil {
+		other.Close()
+		t.Fatal("second daemon acquired state")
 	}
-}
-
-// A recorded PID that now belongs to an unrelated process must survive the
-// reap. macOS has no /proc, so this exercises the ps fallback there.
-func TestReapSkipsReusedPID(t *testing.T) {
 	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	if argv := procArgv(cmd.Process.Pid); len(argv) < 2 || filepath.Base(argv[0]) != "sleep" || argv[1] != "30" {
-		t.Fatalf("procArgv = %q, want sleep 30", argv)
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	path := filepath.Join(dir, "instances.json")
+	reg, _ := OpenRegistry(path)
+	if err := reg.Add(RegistryEntry{PID: cmd.Process.Pid, Model: "m", Port: 41000, Binary: cmd.Path}, []string{"--port", "41000"}); err != nil {
+		t.Fatal(err)
 	}
+	if err := reg.Reconcile(); err == nil {
+		t.Fatal("accepted unrelated process")
+	}
+	saved, err := OpenRegistry(path)
+	if err != nil || len(saved.live) != 1 || cmd.Process.Signal(syscall.Signal(0)) != nil {
+		t.Fatal("lost ambiguous owner")
+	}
+}
 
-	regPath := filepath.Join(t.TempDir(), "instances.json")
-	reg, _ := OpenRegistry(regPath)
-	reg.Add(RegistryEntry{PID: cmd.Process.Pid, Model: "m", Port: 41003, Binary: "/opt/llama.cpp/current/llama-server"})
-	reg2, _ := OpenRegistry(regPath)
-	if got := reg2.ReapOrphans(); len(got) != 0 {
-		t.Fatalf("reaped an unrelated process: %+v", got)
+func TestCompetingListener(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !alive(cmd.Process.Pid) {
-		t.Fatal("unrelated process was killed")
+	defer ln.Close()
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })}
+	go server.Serve(ln)
+	defer server.Close()
+	rt, _ := newRT(t, "STUB_DELAY=0.2")
+	if inst, err := rt.Load(t.Context(), spec(), ln.Addr().(*net.TCPAddr).Port); err == nil {
+		inst.Stop(t.Context())
+		t.Fatal("foreign listener granted readiness")
 	}
 }
 
@@ -492,7 +472,7 @@ func TestVersionAsksTheBinaryOnce(t *testing.T) {
 	if err := os.WriteFile(bin, []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	rt := New("llamacpp", config.Runtime{Type: config.RuntimeLlamaCpp, Binary: bin}, "")
+	rt := New(config.Runtime{Type: config.RuntimeLlamaCpp, Binary: bin}, "")
 	if v := rt.Version(); v != "b11060-a1b2c3d" {
 		t.Fatalf("Version() = %q", v)
 	}
@@ -501,8 +481,28 @@ func TestVersionAsksTheBinaryOnce(t *testing.T) {
 		t.Errorf("binary asked %d times, want once", strings.Count(string(raw), "x"))
 	}
 
-	missing := New("llamacpp", config.Runtime{Type: config.RuntimeLlamaCpp, Binary: filepath.Join(dir, "nope")}, "")
+	missing := New(config.Runtime{Type: config.RuntimeLlamaCpp, Binary: filepath.Join(dir, "nope")}, "")
 	if v := missing.Version(); v != "" {
 		t.Errorf("missing binary: Version() = %q, want empty", v)
 	}
 }
+
+func TestBoundedLogSurvivesFailure(t *testing.T) {
+	var out bytes.Buffer
+	l := boundedLog{tail: newTail(3), file: &out, remaining: 32}
+	b := bytes.Repeat([]byte("x"), 1<<20)
+	if n, err := l.Write(b); err != nil || n != len(b) || out.Len() != 32 || len(l.tail.buf) > 4096 {
+		t.Fatal(n, err)
+	}
+	l.file = failedWriter{}
+	l.remaining = 10
+	l.Write([]byte("disk full\n"))
+	l.Write([]byte("CUDA out of memory\n"))
+	if l.remaining != 0 || l.tail.OOMs() != 1 {
+		t.Fatal("log error interrupted output scanning")
+	}
+}
+
+type failedWriter struct{}
+
+func (failedWriter) Write([]byte) (int, error) { return 0, syscall.ENOSPC }

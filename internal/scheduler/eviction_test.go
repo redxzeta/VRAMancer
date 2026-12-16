@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/job"
 )
 
 // Two models that do not fit together: 5000 + 5000 + headroom > 9488.
@@ -104,7 +104,7 @@ func TestMinResidencyZeroRestoresImmediateEviction(t *testing.T) {
 	h.run(job.Batch, "b")
 	h.run(job.Background, "a")
 	if n := h.loadsOf("a"); n != 2 {
-		t.Errorf("a loaded %d times, want 2 (0.1 behaviour)", n)
+		t.Errorf("a loaded %d times, want 2", n)
 	}
 }
 

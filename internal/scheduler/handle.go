@@ -2,12 +2,11 @@ package scheduler
 
 import (
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/residency"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/residency"
 )
 
 // Grant tells the API layer that one step of a job may run now on the given
@@ -31,6 +30,7 @@ type Usage struct {
 
 // Terminal errors reported through Handle.Err.
 var (
+	ErrOverloaded     = errors.New("scheduler capacity reached")
 	ErrQueueTimeout   = errors.New("max_wait exceeded while queued")
 	ErrCancelled      = errors.New("cancelled by client")
 	ErrModelDisabled  = errors.New("model disabled after repeated failures")
@@ -67,9 +67,6 @@ func newHandle(s *Scheduler, j *job.Job) *Handle {
 	return &Handle{job: j, s: s, grants: make(chan Grant, j.Steps), done: make(chan struct{})}
 }
 
-// Job returns the underlying job (read-only after Submit).
-func (h *Handle) Job() *job.Job { return h.job }
-
 // Grants delivers one Grant per step. The channel is buffered for all steps
 // so the scheduler never blocks on the API layer.
 func (h *Handle) Grants() <-chan Grant { return h.grants }
@@ -88,12 +85,12 @@ func (h *Handle) Err() error {
 // Cancel asks the scheduler to drop the job. Done is closed once the
 // scheduler has processed it; grants issued before that must still be
 // reported via StepDone (see the API layer's abandon()).
-func (h *Handle) Cancel() { h.s.send(evCancel{id: h.job.ID}) }
+func (h *Handle) Cancel() { h.s.send(evCancel{owner: h, id: h.job.ID}) }
 
 // StepDone reports the outcome of a granted step. err != nil fails the job;
 // remaining in-flight steps are expected to be abandoned by the caller.
 func (h *Handle) StepDone(step int, err error, u Usage) {
-	h.s.send(evStepDone{id: h.job.ID, step: step, err: err, usage: u})
+	h.s.send(evStepDone{owner: h, id: h.job.ID, step: step, err: err, usage: u})
 }
 
 // finish is called by the scheduler loop exactly once.
@@ -117,7 +114,6 @@ type jobState struct {
 	completed  int
 	inflight   int
 	failed     bool
-	failErr    error
 	firstGrant time.Time
 	// lastProgress is when the job was enqueued or last finished a step;
 	// the starvation guard measures from here.
@@ -131,7 +127,3 @@ type jobState struct {
 }
 
 func (js *jobState) remaining() int { return js.job.Steps - js.dispatched }
-
-func (js *jobState) String() string {
-	return fmt.Sprintf("%s(%s %s %s %d/%d)", js.job.ID, js.job.Class, js.job.Kind, js.job.Target(), js.completed, js.job.Steps)
-}

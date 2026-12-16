@@ -1,8 +1,7 @@
 # binaries
 /bin/
 /dist/
-/gridcore
-/gridcore.exe
+/vramancer
 
 # go
 *.test
@@ -11,7 +10,12 @@ coverage.html
 
 # local state / configs
 /config.yaml
-/.gridcore/
+/.vramancer/
+.env
+credentials
+*.log
+profiles.json
+instances.json
 
 # editors / os
 .DS_Store

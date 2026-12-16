@@ -1,9 +1,4 @@
 // Package nvidia implements gpu.Monitor on top of nvidia-smi.
-//
-// It shells out rather than binding NVML so the binary stays cgo-free and
-// cross-compiles from macOS. Two queries per snapshot, ~20-40 ms total,
-// which is fine at a 500 ms poll interval. NVML can replace the exec path
-// later without touching the parser or the interface.
 package nvidia
 
 import (
@@ -15,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/w512/gridcore/internal/gpu"
+	"github.com/redxzeta/VRAMancer/internal/gpu"
 )
 
 const (
@@ -35,6 +30,7 @@ func New(idx int) *Monitor { return &Monitor{Index: idx, Binary: "nvidia-smi"} }
 
 // Snapshot implements gpu.Monitor.
 func (m *Monitor) Snapshot(ctx context.Context) (gpu.Snapshot, error) {
+	started := time.Now()
 	id := strconv.Itoa(m.Index)
 	gpuOut, err := m.run(ctx, "--id="+id, "--query-gpu="+gpuQuery, "--format="+csvFormat)
 	if err != nil {
@@ -53,7 +49,7 @@ func (m *Monitor) Snapshot(ctx context.Context) (gpu.Snapshot, error) {
 		return gpu.Snapshot{}, err
 	}
 	snap.Processes = procs
-	snap.At = time.Now()
+	snap.At = started
 	return snap, nil
 }
 
@@ -75,9 +71,8 @@ func ParseGPU(out []byte) (gpu.Snapshot, error) {
 	if line == "" {
 		return gpu.Snapshot{}, fmt.Errorf("nvidia-smi: empty gpu query output")
 	}
-	// Only the first line matters when --id is used; tolerate extra lines.
-	if i := strings.IndexByte(line, '\n'); i >= 0 {
-		line = line[:i]
+	if strings.Contains(line, "\n") {
+		return gpu.Snapshot{}, fmt.Errorf("ambiguous GPU reading")
 	}
 	f := splitCSV(line)
 	if len(f) != 4 {
@@ -96,11 +91,10 @@ func ParseGPU(out []byte) (gpu.Snapshot, error) {
 		util = v
 	}
 	return gpu.Snapshot{
-		Name:       f[0],
-		MemoryKind: gpu.Dedicated,
-		TotalMB:    total,
-		UsedMB:     used,
-		UtilPct:    util,
+		Name:    f[0],
+		TotalMB: total,
+		UsedMB:  used,
+		UtilPct: util,
 	}, nil
 }
 
@@ -121,10 +115,9 @@ func ParseProcesses(out []byte) ([]gpu.ProcessUsage, error) {
 		if err != nil {
 			return nil, fmt.Errorf("nvidia-smi: pid: %w", err)
 		}
-		// used_memory is "[N/A]" on some drivers/WSL; attribute 0 rather than fail.
 		mb, err := atoi(f[1])
-		if err != nil {
-			mb = 0
+		if err != nil || mb < 0 || pid <= 0 {
+			return nil, fmt.Errorf("invalid GPU process usage")
 		}
 		procs = append(procs, gpu.ProcessUsage{PID: pid, UsedMB: mb})
 	}

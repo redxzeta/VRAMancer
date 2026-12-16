@@ -2,22 +2,25 @@
 //
 // Load spawns `llama-server --model ... --port N` in its own process group,
 // tees its output to a log file and polls GET /health until it answers 200.
-// Stop sends SIGTERM to the group and escalates to SIGKILL after
+// Stop signals the direct child and escalates after
 // runtime.StopGrace. No VRAM knowledge lives here: the scheduler measures
 // the process through the GPU monitor by PID.
 package llamacpp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,16 +28,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/runtime"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/runtime"
 )
 
 // Runtime implements runtime.Runtime for llama.cpp.
 type Runtime struct {
-	name        string
-	binary      string
-	defaultArgs []string
+	binary string
+
 	loadTimeout time.Duration
 	logDir      string
 
@@ -49,75 +51,9 @@ type Runtime struct {
 
 	versionOnce sync.Once
 	version     string
-	helpOnce    sync.Once
-	help        string
 }
 
 var errWarmupOOM = errors.New("device out of memory during warmup")
-
-// unifiedDefault is one launch default for unified memory: the flag pairs
-// to add when the binary knows them (the first spelling it knows wins), and
-// the flags that mean the user already chose.
-type unifiedDefault struct {
-	options [][]string
-	user    []string
-}
-
-// unifiedDefaults keep a model's footprint what it is right after loading,
-// so that admission can rely on it. Measured on an M4 Pro, llama.cpp
-// b11146, gemma4-12b at 16K x 2 slots:
-//
-//   - without mmap the weights are anonymous memory: they show up in the
-//     footprint, leave with the process, and Metal does not wrap the whole
-//     file (host-side tensors included) in one GPU buffer; it loads faster
-//     too (3.65 s against 6.8);
-//   - the RAM prompt cache (--cache-ram, default 8192 MiB) grew the process
-//     from 8.8 to 18.2 GB over 12 distinct prompts;
-//   - context checkpoints (up to 32 per slot) added 1.1 GB more.
-//
-// On a dedicated GPU all of that is host RAM and none of GridCore's
-// business; on unified memory it is the same pool as the model. A user who
-// wants the cache or checkpoints back sets the flag in the model's args,
-// and the measured peak then covers the growth.
-var unifiedDefaults = []unifiedDefault{
-	{options: [][]string{{"--load-mode", "none"}, {"--no-mmap"}}, user: []string{"--load-mode", "-lm", "--mmap", "--no-mmap", "--mlock"}},
-	{options: [][]string{{"--cache-ram", "0"}}, user: []string{"--cache-ram", "-cram"}},
-	{options: [][]string{{"--ctx-checkpoints", "0"}}, user: []string{"--ctx-checkpoints", "-ctxcp", "--swa-checkpoints"}},
-}
-
-// unifiedArgs returns the unified-memory defaults the binary understands and
-// the model's args do not override.
-func (r *Runtime) unifiedArgs(spec *model.Spec) []string {
-	help := r.helpText()
-	var out []string
-	for _, d := range unifiedDefaults {
-		if hasFlag(spec.Args, d.user...) || hasFlag(r.defaultArgs, d.user...) {
-			continue
-		}
-		for _, opt := range d.options {
-			if strings.Contains(help, opt[0]) {
-				out = append(out, opt...)
-				break
-			}
-		}
-	}
-	return out
-}
-
-// helpText is `llama-server --help`, asked once: flags come and go between
-// builds (--no-mmap became --load-mode in b11146).
-func (r *Runtime) helpText() string {
-	r.helpOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, r.binary, "--help")
-		cmd.Env = append(os.Environ(), r.Env...)
-		cmd.WaitDelay = time.Second
-		out, _ := cmd.CombinedOutput()
-		r.help = string(out)
-	})
-	return r.help
-}
 
 // versionTimeout bounds `llama-server --version`. A CUDA build initialises
 // the driver to list devices first, which takes a fraction of a second.
@@ -131,10 +67,13 @@ func (r *Runtime) Version() string {
 		ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, r.binary, "--version")
-		cmd.Env = append(os.Environ(), r.Env...)
+		cmd.Env = childEnv(r.Env)
 		cmd.WaitDelay = time.Second
-		out, _ := cmd.CombinedOutput() // the exit status says nothing useful
-		r.version = parseVersion(string(out))
+		var out bytes.Buffer
+		log := &boundedLog{file: &out, remaining: 64 << 10}
+		cmd.Stdout, cmd.Stderr = log, log
+		_ = cmd.Run()
+		r.version = parseVersion(out.String())
 	})
 	return r.version
 }
@@ -179,13 +118,12 @@ func parseVersion(out string) string {
 	return id
 }
 
-// New creates a runtime from its config entry. logDir receives one file per
-// instance: <model>-<port>.log.
-func New(name string, rc config.Runtime, logDir string) *Runtime {
+// New creates a runtime from its config entry. logDir receives one bounded file per model.
+func New(rc config.Runtime, logDir string) *Runtime {
 	return &Runtime{
-		name:           name,
-		binary:         rc.Binary,
-		defaultArgs:    append([]string(nil), rc.DefaultArgs...),
+
+		binary: rc.Binary,
+
 		loadTimeout:    rc.LoadTimeout,
 		logDir:         logDir,
 		HealthInterval: 200 * time.Millisecond,
@@ -193,10 +131,7 @@ func New(name string, rc config.Runtime, logDir string) *Runtime {
 	}
 }
 
-func (r *Runtime) Name() string { return r.name }
-
-// Args builds the llama-server command line for spec on port. Exposed for
-// tests and `gridcore models --args`.
+// Args builds the llama-server command line for spec on port.
 func (r *Runtime) Args(spec *model.Spec, port int) []string {
 	args := []string{
 		"--model", spec.Path,
@@ -207,7 +142,7 @@ func (r *Runtime) Args(spec *model.Spec, port int) []string {
 		"--alias", spec.ID,
 		"--no-webui",
 	}
-	if !hasFlag(spec.Args, "-ngl", "--gpu-layers", "--n-gpu-layers") && !hasFlag(r.defaultArgs, "-ngl", "--gpu-layers", "--n-gpu-layers") {
+	if !hasFlag(spec.LaunchArgs(), "-ngl", "--gpu-layers", "--n-gpu-layers") {
 		args = append(args, "--n-gpu-layers", "999")
 	}
 	if spec.MMProj != "" {
@@ -220,11 +155,7 @@ func (r *Runtime) Args(spec *model.Spec, port int) []string {
 	if spec.HasCapability(config.CapEmbedding) && !spec.HasCapability(config.CapChat) && !spec.HasCapability(config.CapCompletion) {
 		args = append(args, "--embedding")
 	}
-	if spec.Unified {
-		args = append(args, r.unifiedArgs(spec)...)
-	}
-	args = append(args, r.defaultArgs...)
-	args = append(args, spec.Args...)
+	args = append(args, spec.LaunchArgs()...)
 	return args
 }
 
@@ -247,13 +178,16 @@ func (r *Runtime) Load(ctx context.Context, spec *model.Spec, port int) (runtime
 		defer cancel()
 	}
 
+	if !spec.Unchanged() {
+		return nil, errors.New("launch files changed; restart required")
+	}
 	var logFile *os.File
 	if r.logDir != "" {
-		if err := os.MkdirAll(r.logDir, 0o755); err != nil {
+		if err := os.MkdirAll(r.logDir, 0o700); err != nil {
 			return nil, fmt.Errorf("llamacpp: log dir: %w", err)
 		}
-		name := filepath.Join(r.logDir, fmt.Sprintf("%s-%d.log", sanitize(spec.ID), port))
-		f, err := os.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		name := filepath.Join(r.logDir, sanitize(spec.ID)+".log")
+		f, err := os.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
 		if err != nil {
 			return nil, fmt.Errorf("llamacpp: open log: %w", err)
 		}
@@ -262,63 +196,78 @@ func (r *Runtime) Load(ctx context.Context, spec *model.Spec, port int) (runtime
 
 	args := r.Args(spec, port)
 	cmd := exec.Command(r.binary, args...)
-	cmd.Env = append(os.Environ(), r.Env...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = childEnv(r.Env)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	// Do not tie the child's lifetime to ctx: ctx bounds the *load*, and a
 	// timed-out load is killed explicitly below.
 
 	tail := newTail(r.tailLines)
-	var sinks []io.Writer = []io.Writer{tail}
+	cmd.WaitDelay = time.Second
+	output := &boundedLog{tail: tail, remaining: 4 << 20}
 	if logFile != nil {
-		sinks = append(sinks, logFile)
+		output.file = logFile
 	}
-	pr, pw := io.Pipe()
-	cmd.Stdout = pw
-	cmd.Stderr = pw
-
-	if err := cmd.Start(); err != nil {
-		pw.Close()
+	cmd.Stdout = output
+	cmd.Stderr = output
+	// Linux delivers Pdeathsig when the creating thread exits. Pin that
+	// thread until Wait, including the interval before registration.
+	started := make(chan error, 1)
+	registered := make(chan struct{})
+	exited := make(chan error, 1)
+	go func() {
+		goruntime.LockOSThread()
+		defer goruntime.UnlockOSThread()
+		err := cmd.Start()
+		started <- err
+		if err == nil {
+			<-registered
+			exited <- cmd.Wait()
+		}
+	}()
+	if err := <-started; err != nil {
 		if logFile != nil {
 			logFile.Close()
 		}
-		return nil, fmt.Errorf("llamacpp: start %s: %w", r.binary, err)
+		return nil, fmt.Errorf("llamacpp start: %w", err)
 	}
 
 	inst := &Instance{
-		spec:    spec,
-		addr:    "127.0.0.1:" + strconv.Itoa(port),
-		port:    port,
-		cmd:     cmd,
-		done:    make(chan struct{}),
-		tail:    tail,
-		logPath: pathOf(logFile),
-		client:  &http.Client{Timeout: 2 * time.Second},
-	}
-	if r.Registry != nil {
-		r.Registry.Add(RegistryEntry{PID: cmd.Process.Pid, Model: spec.ID, Port: port, Binary: r.binary, StartedAt: time.Now()})
-	}
+		addr: "127.0.0.1:" + strconv.Itoa(port),
+		cmd:  cmd,
+		done: make(chan struct{}),
+		tail: tail,
 
-	// Copy child output to the sinks until the pipe closes.
-	copyDone := make(chan struct{})
+		client: &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}
+	var registration error
+	if r.Registry != nil {
+		registration = r.Registry.Add(RegistryEntry{PID: inst.PID(), Model: spec.ID, Port: port, Binary: r.binary}, args)
+	}
+	close(registered)
 	go func() {
-		defer close(copyDone)
-		_, _ = io.Copy(io.MultiWriter(sinks...), pr)
+		err := <-exited
 		if logFile != nil {
-			logFile.Close()
+			if closeErr := logFile.Close(); closeErr != nil {
+				slog.Warn("child log close failed")
+			}
 		}
-	}()
-	// Reap the process; closing pw ends the copier.
-	go func() {
-		err := cmd.Wait()
-		pw.Close()
-		<-copyDone
 		inst.setErr(err)
 		if r.Registry != nil {
-			r.Registry.Remove(cmd.Process.Pid)
+			if err := r.Registry.Remove(inst.PID()); err != nil {
+				slog.Error("child registry cleanup failed; verify state on restart")
+			}
 		}
 		close(inst.done)
 	}()
-
+	abort := func(cause error) (runtime.Instance, error) {
+		if err := inst.Stop(context.Background()); err != nil {
+			return inst, errors.Join(cause, err)
+		}
+		return nil, cause
+	}
+	if registration != nil {
+		return abort(fmt.Errorf("record child: %w", registration))
+	}
 	// Wait for readiness.
 	tick := time.NewTicker(r.HealthInterval)
 	defer tick.Stop()
@@ -327,30 +276,26 @@ func (r *Runtime) Load(ctx context.Context, spec *model.Spec, port int) (runtime
 		case <-inst.done:
 			return nil, &LoadError{Model: spec.ID, Cause: fmt.Errorf("exited during load: %v", inst.Err()), tail: tail.String(), Summary: tail.Summary()}
 		case <-ctx.Done():
-			_ = inst.Stop(context.Background())
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return nil, &LoadError{Model: spec.ID, Cause: runtime.ErrLoadTimeout, tail: tail.String(), Summary: tail.Summary()}
+				return abort(&LoadError{Model: spec.ID, Cause: runtime.ErrLoadTimeout, tail: tail.String(), Summary: tail.Summary()})
 			}
-			return nil, ctx.Err()
+			return abort(ctx.Err())
 		case <-tick.C:
-			if inst.Health(ctx) == nil {
-				// Metal reports an overcommitted device by failing the
-				// warmup run, yet the server still comes up and answers
-				// /health; every request (and the neighbours') then fails.
+			if ownsListener(inst.PID(), port) && inst.Health(ctx) == nil {
 				if tail.OOMs() > 0 {
-					_ = inst.Stop(context.Background())
-					return nil, &LoadError{Model: spec.ID, Cause: errWarmupOOM, tail: tail.String(), Summary: tail.Summary()}
+					return abort(&LoadError{Model: spec.ID, Cause: errWarmupOOM, tail: tail.String(), Summary: tail.Summary()})
 				}
-				inst.started = time.Now()
+				if !spec.Unchanged() {
+					return abort(errors.New("launch files changed during start"))
+				}
+
 				return inst, nil
 			}
 		}
 	}
 }
 
-// LoadError is a failed load with the server's output attached. Error()
-// stays short (one summary line) so it can be shown to API clients; Tail()
-// has the full context for logs.
+// LoadError keeps diagnostic detail local. The API maps it to a stable error.
 type LoadError struct {
 	Model   string
 	Cause   error
@@ -373,8 +318,7 @@ func (e *LoadError) Tail() string { return e.tail }
 // OOM reports whether the output indicates the device ran out of memory.
 func (e *LoadError) OOM() bool { return looksLikeOOM(e.Summary) || looksLikeOOM(e.tail) }
 
-// looksLikeOOM matches CUDA allocation failures and Metal's
-// "error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)".
+// looksLikeOOM recognizes runtime allocation failures.
 func looksLikeOOM(s string) bool {
 	l := strings.ToLower(s)
 	return strings.Contains(l, "out of memory") ||
@@ -386,14 +330,12 @@ func looksLikeOOM(s string) bool {
 
 // Instance is one llama-server process.
 type Instance struct {
-	spec    *model.Spec
-	addr    string
-	port    int
-	cmd     *exec.Cmd
-	started time.Time
-	tail    *tail
-	logPath string
-	client  *http.Client
+	addr string
+	cmd  *exec.Cmd
+
+	tail *tail
+
+	client *http.Client
 
 	done    chan struct{}
 	errMu   sync.Mutex
@@ -402,14 +344,10 @@ type Instance struct {
 	stopped bool
 }
 
-func (i *Instance) Spec() *model.Spec     { return i.spec }
-func (i *Instance) Addr() string          { return i.addr }
-func (i *Instance) PID() int              { return i.cmd.Process.Pid }
-func (i *Instance) StartedAt() time.Time  { return i.started }
-func (i *Instance) Done() <-chan struct{} { return i.done }
+func (i *Instance) Addr() string { return i.addr }
+func (i *Instance) PID() int     { return i.cmd.Process.Pid }
 
-// LogPath is the file receiving the process output ("" if logging is off).
-func (i *Instance) LogPath() string { return i.logPath }
+func (i *Instance) Done() <-chan struct{} { return i.done }
 
 // OOMs implements runtime.OOMReporter.
 func (i *Instance) OOMs() int { return i.tail.OOMs() }
@@ -442,7 +380,7 @@ func (i *Instance) Health(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	io.Copy(io.Discard, resp.Body)
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("llamacpp: health %d", resp.StatusCode)
@@ -450,7 +388,7 @@ func (i *Instance) Health(ctx context.Context) error {
 	return nil
 }
 
-// Stop implements runtime.Instance: SIGTERM to the process group, then
+// Stop implements runtime.Instance: SIGTERM to the direct child, then
 // SIGKILL after runtime.StopGrace. Safe to call more than once.
 func (i *Instance) Stop(ctx context.Context) error {
 	i.stopMu.Lock()
@@ -463,9 +401,8 @@ func (i *Instance) Stop(ctx context.Context) error {
 		return nil
 	default:
 	}
-	pgid := -i.cmd.Process.Pid // negative pid = whole group (Setpgid)
 	if !already {
-		if err := syscall.Kill(pgid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if err := i.cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			return fmt.Errorf("llamacpp: SIGTERM: %w", err)
 		}
 	}
@@ -477,7 +414,9 @@ func (i *Instance) Stop(ctx context.Context) error {
 	case <-grace.C:
 	case <-ctx.Done():
 	}
-	_ = syscall.Kill(pgid, syscall.SIGKILL)
+	if err := i.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
 	select {
 	case <-i.done:
 		return nil
@@ -502,16 +441,24 @@ func newTail(n int) *tail { return &tail{n: n} }
 func (t *tail) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.buf = append(t.buf, p...)
-	for {
-		i := strings.IndexByte(string(t.buf), '\n')
-		if i < 0 {
+	n := len(p)
+	for len(p) > 0 {
+		end := bytes.IndexByte(p, '\n')
+		if end < 0 {
+			end = len(p)
+		}
+		size := min(4096-len(t.buf), end)
+		t.buf = append(t.buf, p[:size]...)
+		p = p[size:]
+		if size == end && len(p) > 0 {
+			p = p[1:]
+		} else if len(t.buf) < 4096 {
 			break
 		}
-		t.push(string(t.buf[:i]))
-		t.buf = t.buf[i+1:]
+		t.push(string(t.buf))
+		t.buf = t.buf[:0]
 	}
-	return len(p), nil
+	return n, nil
 }
 
 func (t *tail) push(line string) {
@@ -531,11 +478,7 @@ func (t *tail) OOMs() int {
 	return t.ooms
 }
 
-// Summary picks the most informative line: the first out-of-memory error
-// (Metal logs "command buffer failed" first and the reason on the next
-// line), else the first line llama-server logged at error level (the root
-// cause; later ones are consequences), otherwise the last line mentioning an
-// error, otherwise the last line.
+// Summary picks the first allocation error or a recent diagnostic.
 func (t *tail) Summary() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -602,9 +545,37 @@ func sanitize(s string) string {
 	}, s)
 }
 
-func pathOf(f *os.File) string {
-	if f == nil {
-		return ""
+// Never let a disk failure break the child's stdout pipe. Continue
+// scanning for OOM messages after the on-disk log reaches its cap.
+type boundedLog struct {
+	tail      *tail
+	file      io.Writer
+	remaining int
+}
+
+func (l *boundedLog) Write(p []byte) (int, error) {
+	if l.tail != nil {
+		l.tail.Write(p)
 	}
-	return f.Name()
+	if l.remaining > 0 && l.file != nil {
+		n := min(len(p), l.remaining)
+		if written, err := l.file.Write(p[:n]); err != nil || written != n {
+			slog.Warn("child log unavailable")
+			l.remaining = 0
+		} else {
+			l.remaining -= n
+		}
+	}
+	return len(p), nil
+}
+
+func childEnv(extra []string) []string {
+	var out []string
+	for _, v := range os.Environ() {
+		if strings.HasPrefix(v, "VRAMANCER_") || strings.HasPrefix(v, "LLAMA_ARG_") {
+			continue
+		}
+		out = append(out, v)
+	}
+	return append(out, extra...)
 }

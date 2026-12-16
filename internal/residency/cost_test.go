@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/job"
 )
 
 func costSet(opts ...func(*Options)) *Set {

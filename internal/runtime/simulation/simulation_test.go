@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	gpusim "github.com/w512/gridcore/internal/gpu/simulation"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/runtime"
+	gpusim "github.com/redxzeta/VRAMancer/internal/gpu/simulation"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/runtime"
 )
 
 func freePort(t *testing.T) int {
@@ -28,7 +28,7 @@ func freePort(t *testing.T) int {
 
 func TestLoadServeStop(t *testing.T) {
 	gpu := gpusim.New("simulation", 16000)
-	rt := New("sim", gpu)
+	rt := New(gpu)
 	rt.RequestDelay = 5 * time.Millisecond
 	spec := &model.Spec{ID: "m", RuntimeType: "simulation", SimulatedVRAMMB: 9000, SimulatedLoad: 10 * time.Millisecond}
 
@@ -100,7 +100,7 @@ func TestLoadServeStop(t *testing.T) {
 }
 
 func TestConcurrencyTracking(t *testing.T) {
-	rt := New("sim", nil)
+	rt := New(nil)
 	rt.RequestDelay = 30 * time.Millisecond
 	spec := &model.Spec{ID: "m", RuntimeType: "simulation"}
 	inst, err := rt.Load(context.Background(), spec, freePort(t))
@@ -128,7 +128,7 @@ func TestConcurrencyTracking(t *testing.T) {
 }
 
 func TestEmbeddingsInputForms(t *testing.T) {
-	rt := New("sim", nil)
+	rt := New(nil)
 	rt.RequestDelay = time.Millisecond
 	inst, err := rt.Load(context.Background(), &model.Spec{ID: "m"}, freePort(t))
 	if err != nil {
@@ -165,7 +165,7 @@ func TestEmbeddingsInputForms(t *testing.T) {
 }
 
 func TestLoadCancelled(t *testing.T) {
-	rt := New("sim", nil)
+	rt := New(nil)
 	spec := &model.Spec{ID: "m", RuntimeType: "simulation", SimulatedLoad: time.Second}
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { time.Sleep(10 * time.Millisecond); cancel() }()
@@ -176,7 +176,7 @@ func TestLoadCancelled(t *testing.T) {
 }
 
 func TestLoadTimeout(t *testing.T) {
-	rt := New("sim", nil)
+	rt := New(nil)
 	rt.LoadTimeout = 10 * time.Millisecond
 	spec := &model.Spec{ID: "m", RuntimeType: "simulation", SimulatedLoad: time.Second}
 	_, err := rt.Load(context.Background(), spec, freePort(t))
@@ -187,7 +187,7 @@ func TestLoadTimeout(t *testing.T) {
 
 func TestKillClosesDone(t *testing.T) {
 	gpu := gpusim.New("simulation", 16000)
-	rt := New("sim", gpu)
+	rt := New(gpu)
 	spec := &model.Spec{ID: "m", RuntimeType: "simulation", SimulatedVRAMMB: 100}
 	inst, err := rt.Load(context.Background(), spec, freePort(t))
 	if err != nil {

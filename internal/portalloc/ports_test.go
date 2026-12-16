@@ -17,7 +17,7 @@ import (
 func testAllocator(t *testing.T) *Allocator {
 	t.Helper()
 	a := New()
-	a.dir = t.TempDir()
+	a.dir = t.TempDir() + "/locks"
 	t.Cleanup(func() {
 		for port := range a.inUse {
 			a.Release(port)
@@ -82,7 +82,7 @@ func TestTCPListenerIsSkippedWithoutLeakingLock(t *testing.T) {
 	}
 }
 
-// A separate GridCore process reserves a port without opening a TCP listener.
+// A separate VRAMancer process reserves a port without opening a TCP listener.
 // Killing it must release the lock even though its lock file stays on disk.
 func TestReservationAcrossProcesses(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -96,7 +96,7 @@ func TestReservationAcrossProcesses(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestReservationProcessHelper$")
-	cmd.Env = append(os.Environ(), "GRIDCORE_TEST_PORT_LOCK_DIR="+a.dir, "GRIDCORE_TEST_PORT="+strconv.Itoa(port))
+	cmd.Env = append(os.Environ(), "VRAMANCER_TEST_PORT_LOCK_DIR="+a.dir, "VRAMANCER_TEST_PORT="+strconv.Itoa(port))
 	cmd.Stderr = os.Stderr
 	out, err := cmd.StdoutPipe()
 	if err != nil {
@@ -128,11 +128,11 @@ func TestReservationAcrossProcesses(t *testing.T) {
 }
 
 func TestReservationProcessHelper(t *testing.T) {
-	dir := os.Getenv("GRIDCORE_TEST_PORT_LOCK_DIR")
+	dir := os.Getenv("VRAMANCER_TEST_PORT_LOCK_DIR")
 	if dir == "" {
 		return
 	}
-	port, err := strconv.Atoi(os.Getenv("GRIDCORE_TEST_PORT"))
+	port, err := strconv.Atoi(os.Getenv("VRAMANCER_TEST_PORT"))
 	if err != nil {
 		t.Fatal(err)
 	}

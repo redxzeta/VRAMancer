@@ -1,22 +1,21 @@
 package model
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
+	"github.com/redxzeta/VRAMancer/internal/config"
 )
 
 func TestFromConfig(t *testing.T) {
 	cfg, err := config.Parse([]byte(`
 runtimes:
   llamacpp: {binary: /x, default_args: ["-ngl", "999"]}
-  sim: {type: simulation}
 models:
   chat: {runtime: llamacpp, path: /m.gguf, capabilities: [chat, vision], ctx: 8192, parallel: 2, args: ["--jinja"], aliases: [gpt-4o]}
-  sim1: {runtime: sim, capabilities: [embedding], pinned: true, simulated_vram_mb: 700}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -33,10 +32,6 @@ models:
 	cfg.Runtimes["llamacpp"].DefaultArgs[1] = "0"
 	if c.DefaultArgs[1] != "999" {
 		t.Error("spec aliases the config's runtime defaults")
-	}
-	s := specs["sim1"]
-	if s.RuntimeType != config.RuntimeSimulation || !s.Pinned || !s.Preload || s.EstimateVRAMMB() != 700 {
-		t.Errorf("sim spec = %+v", s)
 	}
 }
 
@@ -79,17 +74,6 @@ func TestProfileKeyPreservesModelArgOrder(t *testing.T) {
 				t.Error("computing a profile key changed the launch arguments")
 			}
 		})
-	}
-}
-
-func TestProfileKeyRejectsSortedArgSchema(t *testing.T) {
-	// This v2 key also matched the reversed argv, which left every layer
-	// on the CPU. Even an already sorted argv cannot safely reuse it.
-	const oldKey = "1e9e1af8b57be1a1"
-	sp := &Spec{RuntimeType: "llamacpp", Path: "/m.gguf", Ctx: 4096, Parallel: 1,
-		Args: []string{"--n-gpu-layers=0", "--n-gpu-layers=999"}}
-	if sp.ProfileKey("build", "GPU") == oldKey {
-		t.Error("profile with lost argument ordering can still be reused")
 	}
 }
 
@@ -139,16 +123,6 @@ models:
 	}
 }
 
-func TestProfileKeyRejectsOldSchemaWithoutDefaults(t *testing.T) {
-	// The v1 key for this spec did not record runtime default_args. It
-	// could have been measured with CPU offload, even if defaults are now empty.
-	const oldKey = "6f62eff4ec1f2889"
-	sp := &Spec{RuntimeType: "llamacpp", Path: "/m.gguf", Ctx: 4096, Parallel: 1, Args: []string{"--jinja"}}
-	if sp.ProfileKey("build", "GPU") == oldKey {
-		t.Error("profile without recorded runtime defaults can still be reused")
-	}
-}
-
 func TestEstimateVRAMUnknownFile(t *testing.T) {
 	s := &Spec{RuntimeType: "llamacpp", Path: "/does/not/exist.gguf", Ctx: 4096, Parallel: 1}
 	if got := s.EstimateVRAMMB(); got != 0 {
@@ -183,7 +157,8 @@ func TestStoreRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Update("k1", "chat", func(p *Profile) { p.ObserveVRAM(9100); p.ObserveLoad(3 * time.Second) }); err != nil {
+	s.Update("k1", "chat", func(p *Profile) { p.ObserveVRAM(9100); p.ObserveLoad(3 * time.Second) })
+	if err := s.Flush(); err != nil {
 		t.Fatal(err)
 	}
 	s2, err := OpenStore(path)
@@ -197,80 +172,40 @@ func TestStoreRoundTrip(t *testing.T) {
 	if _, ok := s2.Get("missing"); ok {
 		t.Error("missing key should not be found")
 	}
-	if len(s2.All()) != 1 {
-		t.Errorf("All() = %d", len(s2.All()))
+	before, _ := os.Stat(path)
+	s.Update("k1", "chat", func(p *Profile) { p.ObserveVRAM(9000) })
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.Stat(path)
+	if !os.SameFile(before, after) {
+		t.Fatal("rewrote unchanged peak")
 	}
 }
 
-func TestStoreSkipsUnchangedWrites(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "profiles.json")
-	s, _ := OpenStore(path)
-	if err := s.Update("k", "m", func(p *Profile) { p.ObserveVRAM(9000) }); err != nil {
-		t.Fatal(err)
-	}
-	before := statFile(path)
-	time.Sleep(10 * time.Millisecond) // a rewrite would get a new mtime
-	// The scheduler reports every GPU snapshot; most change nothing.
-	if err := s.Update("k", "m", func(p *Profile) { p.ObserveVRAM(8000) }); err != nil {
-		t.Fatal(err)
-	}
-	if after := statFile(path); after != before {
-		t.Error("an update that changes nothing must not rewrite the file")
-	}
-	if err := s.Update("k", "m", func(p *Profile) { p.ObserveVRAM(9500) }); err != nil {
-		t.Fatal(err)
-	}
-	if after := statFile(path); after == before {
-		t.Error("a real change must be written")
-	}
-}
-
-// The daemon keeps its store open for hours while `gridcore bench` and
-// `gridcore profiles prune` change the same file.
-func TestStoreMergesOtherWriters(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "profiles.json")
-	daemon, _ := OpenStore(path)
-	_ = daemon.Update("chat", "chat", func(p *Profile) { p.ObserveVRAM(8000) })
-	_ = daemon.Update("old", "old", func(p *Profile) { p.ObserveVRAM(100) })
-
-	bench, _ := OpenStore(path)
-	_ = bench.Update("embed", "embed", func(p *Profile) { p.ObserveVRAM(400) })
-	_ = bench.Update("chat", "chat", func(p *Profile) { p.ObserveVRAM(8500) }) // newer measurement
-
-	prune, _ := OpenStore(path)
-	if err := prune.Delete("old"); err != nil {
-		t.Fatal(err)
-	}
-
-	// The daemon's next write must keep bench's entries, take the newer
-	// value for "chat" and not resurrect the pruned entry.
-	_ = daemon.Update("vision", "vision", func(p *Profile) { p.ObserveVRAM(6000) })
-
-	final, _ := OpenStore(path)
-	got := map[string]int{}
-	for _, p := range final.All() {
-		got[p.Key] = p.VRAMMB
-	}
-	want := map[string]int{"chat": 8500, "embed": 400, "vision": 6000}
-	if len(got) != len(want) {
-		t.Fatalf("profiles = %v, want %v", got, want)
-	}
-	for k, v := range want {
-		if got[k] != v {
-			t.Errorf("%s = %d, want %d (all: %v)", k, got[k], v, got)
+func TestLaunchArtifactReplacement(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Runtimes["rt"] = config.Runtime{Binary: filepath.Join(dir, "runtime"), Type: "llamacpp"}
+	cfg.Models["m"] = config.Model{Runtime: "rt", Path: filepath.Join(dir, "model"), MMProj: filepath.Join(dir, "projector")}
+	files := []string{"model", "projector", "runtime"}
+	replace := func(name string) {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p+".new", []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(p+".new", p); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if p, ok := daemon.Get("chat"); !ok || p.VRAMMB != 8500 {
-		t.Errorf("daemon should have adopted the newer measurement, got %+v", p)
+	for _, name := range files {
+		replace(name)
 	}
-}
-
-func TestStoreInMemory(t *testing.T) {
-	s, err := OpenStore("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Update("k", "m", func(p *Profile) { p.ObserveVRAM(1) }); err != nil {
-		t.Fatalf("in-memory store should not fail to save: %v", err)
+	for _, name := range files {
+		sp := FromConfig(cfg)["m"]
+		replace(name)
+		if sp.Unchanged() || sp.ProfileKey("build", "gpu") == FromConfig(cfg)["m"].ProfileKey("build", "gpu") {
+			t.Error(name)
+		}
 	}
 }

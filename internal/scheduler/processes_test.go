@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestGPUProcessesListsEveryProcess(t *testing.T) {
@@ -42,7 +41,7 @@ func TestGPUProcessesListsEveryProcess(t *testing.T) {
 	}
 
 	// The GPU is polled every 10ms here; names are looked up once per PID.
-	time.Sleep(100 * time.Millisecond)
+	h.eventually(func(next State) bool { return next.GPU.SnapshotAt.After(st.GPU.SnapshotAt) }, "next GPU poll")
 	for _, pid := range []int{chatPID, embedPID, 1337, 4242, 1200} {
 		if n := h.names.lookups(pid); n != 1 {
 			t.Errorf("pid %d looked up %d times, want 1", pid, n)
@@ -53,9 +52,9 @@ func TestGPUProcessesListsEveryProcess(t *testing.T) {
 	h.gpu.Detach(4242)
 	h.eventually(func(st State) bool { return len(st.GPU.Processes) == 4 }, "game gone")
 	h.names.set(4242, "llama-server")
-	h.gpu.Attach(4242, 7940)
+	h.gpu.Attach(4242, 4940)
 	h.eventually(func(st State) bool {
-		return len(st.GPU.Processes) == 5 && st.GPU.Processes[1] == GPUProcess{PID: 4242, Name: "llama-server", UsedMB: 7940}
+		return len(st.GPU.Processes) == 5 && st.GPU.Processes[1] == GPUProcess{PID: 4242, Name: "llama-server", UsedMB: 4940}
 	}, "a reused PID gets its new name")
 }
 

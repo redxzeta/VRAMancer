@@ -16,7 +16,7 @@
 //
 // Among the models the rules allow, victims are the set that is cheapest to
 // lose: reload time weighted by recent demand (cost mode), or least
-// recently used first (lru mode, the 0.1 behaviour).
+// recently used first (lru mode).
 //
 // The Set is not goroutine-safe: the scheduler loop is its only user.
 package residency
@@ -26,19 +26,20 @@ import (
 	"sort"
 	"time"
 
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/runtime"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/runtime"
 )
 
 // State is the lifecycle of a resident entry.
 type State string
 
 const (
-	Loading  State = "loading"  // Runtime.Load in progress; VRAMMB is a reservation
-	Ready    State = "ready"    // serving
-	Draining State = "draining" // no new dispatches; waiting for Running to hit 0
-	Stopping State = "stopping" // Instance.Stop in progress
+	Loading     State = "loading"  // Runtime.Load in progress; VRAMMB is a reservation
+	Ready       State = "ready"    // serving
+	Draining    State = "draining" // no new dispatches; waiting for Running to hit 0
+	Quarantined State = "quarantined"
+	Stopping    State = "stopping" // Instance.Stop in progress
 )
 
 // Tier is the eviction protection level.
@@ -90,8 +91,7 @@ func (e *Entry) FreeSlots() int {
 	return 0
 }
 
-// Options configure eviction. The zero value (apart from HotTTL) is the
-// 0.1 behaviour: LRU order and no minimum residency.
+// Options configure eviction. The zero value selects LRU with no minimum residency.
 type Options struct {
 	HotTTL time.Duration
 	// MinResidency bounds model thrash; see the package comment. 0 = off.
@@ -353,30 +353,6 @@ func (s *Set) VictimsFor(needMB int, c job.Class, overdue bool, now time.Time) [
 	return s.lru(cands, needMB, now)
 }
 
-// ColdVictim picks the cold model that is cheapest to lose (the oldest in
-// lru mode), or nil. Unlike VictimsFor it ignores min_residency: that rule
-// keeps classes from taking turns evicting each other's models, while this
-// is for the host running out of memory (unified memory under pressure).
-func (s *Set) ColdVictim(now time.Time) *Entry {
-	var cands []*Entry
-	for _, e := range s.entries {
-		if e.State == Ready && !e.Evicting && s.Tier(e, now) == Cold {
-			cands = append(cands, e)
-		}
-	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].ID < cands[j].ID })
-	var vs []*Entry
-	if s.opts.Cost && len(cands) <= maxExactCandidates {
-		vs = s.cheapest(cands, 1, now)
-	} else {
-		vs = s.lru(cands, 1, now)
-	}
-	if len(vs) == 0 {
-		return nil
-	}
-	return vs[0]
-}
-
 func (s *Set) lru(cands []*Entry, needMB int, now time.Time) []*Entry {
 	var cold, hot []*Entry
 	for _, e := range cands {
@@ -485,4 +461,14 @@ func (s *Set) cheapest(cands []*Entry, needMB int, now time.Time) []*Entry {
 		out[k] = cands[i]
 	}
 	return out
+}
+
+// Transitioning blocks overlapping starts and reuse during uncertain exits.
+func (s *Set) Transitioning() bool {
+	for _, e := range s.entries {
+		if e.State == Loading || e.State == Stopping || e.State == Quarantined {
+			return true
+		}
+	}
+	return false
 }

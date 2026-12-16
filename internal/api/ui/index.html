@@ -3,31 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GridCore</title>
+<title>VRAMancer</title>
 <style>
 :root {
-	--bg: #f6f7f9; --card: #fff; --fg: #1d2430; --dim: #6b7685; --line: #e3e7ec;
-	--interactive: #b04fd0; --background: #1b9aaa; --batch: #3d6fd8;
-	--hot: #b04fd0; --pinned: #3d6fd8; --cold: #8d98a6;
-	--ok: #2e9d63; --warn: #d6911e; --bad: #d64545; --free: #eef1f4; --ext: #b9c1cb; --ext-other: #d6dce3;
-}
-@media (prefers-color-scheme: dark) {
-	:root {
-		--bg: #12161c; --card: #1a2028; --fg: #e3e8ee; --dim: #8b96a4; --line: #2a323d;
-		--interactive: #c77ee0; --background: #2fb8c9; --batch: #6b93ee;
-		--hot: #c77ee0; --pinned: #6b93ee; --cold: #6e7987;
-		--ok: #45b97c; --warn: #e3a440; --bad: #e86464; --free: #232a34; --ext: #4a5462; --ext-other: #3a4452;
-	}
+	color-scheme: dark;
+	--bg: #0c1016; --card: #131a23; --fg: #e4ebf4; --dim: #9cabbf; --line: #273445;
+	--interactive: #6adcca; --background: #7daafa; --batch: #c7a4ff;
+	--hot: var(--interactive); --pinned: var(--background); --cold: #92a2ba;
+	--ok: #6adcca; --warn: #fac674; --bad: #ff8686; --free: #222c38; --ext: #47586f; --ext-other: #344154;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, sans-serif; }
 .mono, td.num, .ev-time { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
 header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 14px 22px; border-bottom: 1px solid var(--line); background: var(--card); }
 header h1 { font-size: 18px; margin: 0; letter-spacing: .2px; }
 header .device { color: var(--dim); }
 header .spacer { flex: 1; }
-.badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; letter-spacing: .3px; color: #fff; background: var(--dim); }
+.badge { display: inline-block; padding: 2px 9px; border-radius: 4px; font-size: 12px; font-weight: 600; letter-spacing: .3px; color: var(--bg); background: var(--dim); }
 .badge.idle { background: var(--ok); }
 .badge.interactive { background: var(--interactive); }
 .badge.normal { background: var(--ok); }
@@ -38,7 +31,7 @@ header .spacer { flex: 1; }
 .conn.down::before { background: var(--bad); }
 main { padding: 18px 22px 40px; display: grid; gap: 16px; max-width: 1500px; margin: 0 auto; }
 main.stale { opacity: .55; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+.card { overflow-x:auto; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
 .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .8px; color: var(--dim); margin: 0 0 10px; font-weight: 600; }
 .card h2 .count { color: var(--fg); margin-left: 6px; }
 .row { display: grid; gap: 16px; }
@@ -46,7 +39,7 @@ main.stale { opacity: .55; }
 .row.jobs { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 @media (max-width: 1100px) { .row.charts, .row.jobs { grid-template-columns: minmax(0, 1fr); } }
 .membar { display: flex; height: 34px; border-radius: 7px; overflow: hidden; background: var(--free); }
-.membar div { height: 100%; min-width: 2px; display: flex; align-items: center; justify-content: center; color: #fff; font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 6px; border-right: 1px solid var(--card); }
+.membar div { height: 100%; min-width: 2px; display: flex; align-items: center; justify-content: center; color: var(--bg); font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 6px; border-right: 1px solid var(--card); }
 .membar .loading { background: repeating-linear-gradient(45deg, var(--warn), var(--warn) 6px, transparent 6px, transparent 12px); color: var(--fg); }
 .membar .external { background: var(--ext); color: var(--fg); }
 .membar .unlisted { background: var(--ext-other); color: var(--dim); }
@@ -70,7 +63,7 @@ td.num { text-align: right; white-space: nowrap; }
 .tag.cold { color: var(--cold); }
 .tag.ready { color: var(--ok); }
 .tag.loading { color: var(--warn); }
-.tag.draining, .tag.stopping { color: var(--bad); }
+.tag.draining, .tag.stopping, .tag.quarantined { color: var(--bad); }
 .slots { display: inline-flex; gap: 3px; vertical-align: middle; }
 .slots i { width: 9px; height: 9px; border-radius: 2px; background: var(--free); border: 1px solid var(--line); }
 .slots i.busy { background: var(--ok); border-color: var(--ok); }
@@ -93,17 +86,17 @@ footer a { color: var(--dim); }
 </head>
 <body>
 <header>
-	<h1>GridCore</h1>
+	<h1>VRAMancer</h1>
 	<span class="device" id="device">connecting…</span>
 	<span class="badge" id="mode">—</span>
-	<span class="badge" id="pressure" hidden></span>
+	<span class="badge" id="health" role="status"></span>
 	<span class="spacer"></span>
 	<span class="conn" id="conn">connecting</span>
 </header>
 
 <main id="main">
 	<section class="card">
-		<h2>Memory</h2>
+		<h2>GPU memory <span class="count" id="ownership"></span></h2>
 		<div class="membar" id="membar"></div>
 		<div class="memstats" id="memstats"></div>
 		<div class="legend">
@@ -162,6 +155,7 @@ footer a { color: var(--dim); }
 		</section>
 		<section class="card">
 			<h2>Queued<span class="count" id="queued-count"></span></h2>
+			<div id="depth" class="legend"></div>
 			<table>
 				<thead><tr><th>Class</th><th>Model</th><th style="text-align:right">Waiting</th><th>Why</th></tr></thead>
 				<tbody id="queued"></tbody>
@@ -181,15 +175,15 @@ footer a { color: var(--dim); }
 
 <script>
 "use strict";
-const POLL_MS = 1000;
+const POLL_MS = 2000;
 const HISTORY_MS = 10 * 60 * 1000;
-// Per-request events; hidden by default so that loads, evictions, pressure
+// Per-request events; hidden by default so that loads, evictions, errors
 // and mode changes stay readable under traffic.
 const REQUEST_EVENTS = new Set(["enqueue", "dispatch", "complete", "variant", "preempt", "cancel"]);
 const EVENT_LOG_MAX = 500;
-const history = [];
+const samples = [];
 // The daemon keeps only its last 100 events, and under load per-request ones
-// push loads and evictions out within seconds: the page keeps every event it
+// push loads and evictions out within seconds: the page keeps recent events it
 // has seen since it was opened.
 const eventLog = new Map();
 const $ = (id) => document.getElementById(id);
@@ -215,7 +209,7 @@ function cssVar(name) { return getComputedStyle(document.documentElement).getPro
 function tierColor(tier) { return cssVar(tier === "hot" ? "--hot" : tier === "pinned" ? "--pinned" : "--cold"); }
 function eventClass(kind) {
 	if (["evict", "unloaded", "crash", "load_fail", "disabled", "fail", "timeout", "oom"].includes(kind)) return "k-red";
-	if (["load", "loaded", "enabled", "pressure", "thrash"].includes(kind)) return "k-yellow";
+	if (["load", "loaded", "enabled", "thrash"].includes(kind)) return "k-yellow";
 	if (["dispatch", "complete"].includes(kind)) return "k-green";
 	if (["mode", "preempt", "variant"].includes(kind)) return "k-magenta";
 	return "";
@@ -224,18 +218,14 @@ function shortSubject(s) { return /^[0-9a-f]{16}$/.test(s) ? s.slice(0, 8) : s; 
 
 function renderHeader(st) {
 	const g = st.gpu;
-	$("device").textContent = g.name ? g.name + " · " + (g.memory_kind || "dedicated") + " memory" : "no GPU snapshot yet";
+	$("device").textContent = g.name || "Waiting for GPU";
+	$("ownership").textContent = g.ownership;
+	const health = $("health");
+	health.textContent = st.healthy ? "Healthy" : "Degraded";
+	health.className = st.healthy ? "badge normal" : "badge down";
 	const mode = $("mode");
 	mode.textContent = (st.mode || "—").toUpperCase();
 	mode.className = "badge " + (st.mode || "");
-	const p = $("pressure");
-	if (g.pressure) {
-		p.hidden = false;
-		p.textContent = "memory pressure " + g.pressure;
-		p.className = "badge " + g.pressure;
-	} else {
-		p.hidden = true;
-	}
 }
 
 function renderMemory(st) {
@@ -249,33 +239,31 @@ function renderMemory(st) {
 			const style = loading ? "" : "background:" + tierColor(r.tier);
 			const label = r.id + " " + gb(r.vram_mb);
 			const wide = pct(r.vram_mb) >= 9;
-			html += `<div class="${loading ? "loading" : ""}" style="width:${pct(r.vram_mb)}%;${style}" title="${esc(label + " GB, " + r.state + ", " + r.tier)}">${wide ? esc(label) : ""}</div>`;
+			html += `<div class="${loading ? "loading" : ""}" style="width:${pct(r.vram_mb)}%;${style}" title="${esc(label + " GiB, " + r.state + ", " + r.tier)}">${wide ? esc(label) : ""}</div>`;
 		}
-		// External memory: one segment per process the monitor lists, never
-		// more than external_mb in total (the scheduler holds that figure
-		// while an instance starts or stops). What the driver does not list
-		// stays one "other" segment.
+		// Include memory the driver cannot attribute to a PID.
 		let rest = g.external_mb || 0;
 		for (const p of (g.processes || []).filter((p) => !p.model)) {
 			const mb = Math.min(p.used_mb, rest);
 			if (mb <= 0) continue;
 			rest -= mb;
 			const label = (p.name || "pid " + p.pid) + " " + gb(mb);
-			html += `<div class="external" style="width:${pct(mb)}%" title="${esc((p.name || "unknown") + ", PID " + p.pid + ", " + gb(p.used_mb) + " GB")}">${pct(mb) >= 9 ? esc(label) : ""}</div>`;
+			html += `<div class="external" style="width:${pct(mb)}%" title="${esc((p.name || "unknown") + ", PID " + p.pid + ", " + gb(p.used_mb) + " GiB")}">${pct(mb) >= 9 ? esc(label) : ""}</div>`;
 		}
 		if (rest > 0) {
-			html += `<div class="external unlisted" style="width:${pct(rest)}%" title="${esc("other processes, not listed by the driver, " + gb(rest) + " GB")}">${pct(rest) >= 9 ? "other " + gb(rest) : ""}</div>`;
+			html += `<div class="external unlisted" style="width:${pct(rest)}%" title="${esc("other processes, not listed by the driver, " + gb(rest) + " GiB")}">${pct(rest) >= 9 ? "other " + gb(rest) : ""}</div>`;
 		}
 	}
 	bar.innerHTML = html;
 	const stats = [
-		`committed <b>${gb(g.committed_mb)} / ${gb(budget)} GB</b>`,
-		`available <b>${gb(g.available_mb)} GB</b>`,
-		`measured in use <b>${gb(g.used_mb)} GB</b> of ${gb(g.total_mb)}`,
+		`committed <b>${gb(g.committed_mb)} / ${gb(budget)} GiB</b>`,
+		`available <b>${gb(g.available_mb)} GiB</b>`,
+		`measured in use <b>${gb(g.used_mb)} GiB</b> of ${gb(g.total_mb)}`,
 	];
-	if (g.external_mb > 0) stats.push(`other processes <b>${gb(g.external_mb)} GB</b>`);
-	if (g.util_pct >= 0) stats.push(`utilization <b>${g.util_pct}%</b>`);
-	if (g.memory_kind === "unified") stats.push(`swap <b>${gb(g.swap_used_mb || 0)} GB</b>`);
+	if (g.external_mb > 0) stats.push(`other processes <b>${gb(g.external_mb)} GiB</b>`);
+	if (g.fresh && g.util_pct >= 0) stats.push(`utilization <b>${g.util_pct}%</b>`);
+	else stats.push("utilization unavailable");
+	stats.push((g.fresh ? "sample " : "stale or failed sample ") + since(Date.parse(st.now), g.snapshot_at));
 	$("memstats").innerHTML = stats.map((x) => `<span>${x}</span>`).join("");
 }
 
@@ -288,7 +276,7 @@ function renderModels(st) {
 			<td><b>${esc(r.id)}</b></td>
 			<td><span class="tag ${esc(r.state)}">${esc(r.state)}</span></td>
 			<td><span class="tag ${esc(r.tier)}">${esc(r.tier)}</span></td>
-			<td class="num" title="${r.measured ? "measured" : "estimate until the first measurement"}">${r.measured ? "" : "~"}${gb(r.vram_mb)} GB</td>
+			<td class="num" title="${r.measured ? "reservation floor including observed peak" : "estimate until the first measurement"}">${r.measured ? "" : "~"}${gb(r.vram_mb)} GiB</td>
 			<td><span class="slots" title="${r.busy_slots}/${r.slots} slots busy">${slots}</span></td>
 			<td class="num">${since(now, r.loaded_at)}</td>
 			<td class="num">${r.load_seconds ? r.load_seconds.toFixed(1) + " s" : "—"}</td>
@@ -309,7 +297,7 @@ function renderProcesses(st) {
 	$("procs").innerHTML = procs.map((p) => `<tr>
 			<td class="num">${p.pid}</td>
 			<td>${p.name ? `<b>${esc(p.name)}</b>` : `<span class="reason" title="the process is gone, or the OS does not say">unknown</span>`}</td>
-			<td class="num">${gb(p.used_mb)} GB</td>
+			<td class="num">${gb(p.used_mb)} GiB</td>
 			<td>${p.model ? esc(p.model) : `<span class="reason">external</span>`}</td>
 		</tr>`).join("") || `<tr><td colspan="4" class="empty">no processes reported</td></tr>`;
 	$("procs-count").textContent = procs.length;
@@ -331,6 +319,7 @@ function renderJobs(st) {
 	).join("") || `<tr><td colspan="4" class="empty">queue empty</td></tr>`;
 	$("running-count").textContent = running.length;
 	$("queued-count").textContent = queued.length;
+	$("depth").textContent = ["interactive","background","batch"].map(c => c + " " + queued.filter(j => j.class === c).length).join("  ·  ") + (queued.length ? "  ·  oldest " + fmtMS(Math.max(...queued.map(j=>j.waited_ms))) : "");
 }
 
 function collectEvents(st) {
@@ -359,12 +348,12 @@ function record(st) {
 	const g = st.gpu, q = { interactive: 0, background: 0, batch: 0 };
 	for (const j of st.queued || []) q[j.class] = (q[j.class] || 0) + 1;
 	const t = Date.now();
-	history.push({ t, committed: g.committed_mb, used: g.used_mb, budget: g.budget_mb, util: g.util_pct, q, running: (st.running || []).length });
-	while (history.length && history[0].t < t - HISTORY_MS) history.shift();
+	samples.push({ t, committed: g.committed_mb, used: g.used_mb, budget: g.budget_mb, util: g.fresh && g.util_pct >= 0 ? g.util_pct : null, q, running: (st.running || []).length });
+	while (samples.length && samples[0].t < t - HISTORY_MS) samples.shift();
 }
 
 // drawChart plots series over the last HISTORY_MS. Each series is
-// {value: sample => number, color, dash, fill}.
+// {value: sample => number, color, dash}.
 function drawChart(canvas, series, maxValue, unit) {
 	const dpr = window.devicePixelRatio || 1;
 	const w = canvas.clientWidth, h = canvas.clientHeight;
@@ -389,34 +378,23 @@ function drawChart(canvas, series, maxValue, unit) {
 	ctx.fillStyle = cssVar("--dim");
 	ctx.font = "11px ui-monospace, Menlo, monospace";
 	ctx.textBaseline = "top";
-	ctx.fillText(maxValue.toFixed(unit === "GB" ? 1 : 0) + " " + unit, padL, 1);
+	ctx.fillText(maxValue.toFixed(unit === "GiB" ? 1 : 0) + " " + unit, padL, 1);
 	ctx.textBaseline = "bottom";
 	ctx.fillText("-10 min", padL, h - 1);
 	ctx.textAlign = "right";
 	ctx.fillText("now", w - padR, h - 1);
 	ctx.textAlign = "left";
-	if (history.length < 2) return;
+	if (samples.length < 2) return;
 	for (const s of series) {
 		const color = cssVar(s.color);
 		ctx.beginPath();
-		history.forEach((p, i) => {
-			const px = x(p.t), py = y(s.value(p));
-			if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-		});
-		if (s.fill) {
-			ctx.save();
-			ctx.lineTo(x(history[history.length - 1].t), y(0));
-			ctx.lineTo(x(history[0].t), y(0));
-			ctx.closePath();
-			ctx.globalAlpha = 0.15;
-			ctx.fillStyle = color;
-			ctx.fill();
-			ctx.restore();
-			ctx.beginPath();
-			history.forEach((p, i) => {
-				const px = x(p.t), py = y(s.value(p));
-				if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-			});
+		let gap = true;
+		for (const p of samples) {
+			const value = s.value(p);
+			if (value == null) { gap = true; continue; }
+			if (gap) ctx.moveTo(x(p.t), y(value));
+			else ctx.lineTo(x(p.t), y(value));
+			gap = false;
 		}
 		ctx.strokeStyle = color;
 		ctx.lineWidth = 1.6;
@@ -427,21 +405,21 @@ function drawChart(canvas, series, maxValue, unit) {
 }
 
 function renderCharts() {
-	if (!history.length) return;
-	const memMax = Math.max(1, ...history.map((p) => Math.max(p.budget, p.committed, p.used))) / 1024;
+	if (!samples.length) return;
+	const memMax = Math.max(1, ...samples.map((p) => Math.max(p.budget, p.committed, p.used))) / 1024;
 	drawChart($("c-mem"), [
-		{ value: (p) => p.committed / 1024, color: "--background", fill: true },
+		{ value: (p) => p.committed / 1024, color: "--background" },
 		{ value: (p) => p.used / 1024, color: "--warn" },
 		{ value: (p) => p.budget / 1024, color: "--dim", dash: true },
-	], Math.ceil(memMax), "GB");
-	const qMax = Math.max(4, ...history.map((p) => Math.max(p.q.interactive + p.q.background + p.q.batch, p.running)));
+	], Math.ceil(memMax), "GiB");
+	const qMax = Math.max(4, ...samples.map((p) => Math.max(p.q.interactive + p.q.background + p.q.batch, p.running)));
 	drawChart($("c-queue"), [
 		{ value: (p) => p.q.interactive, color: "--interactive" },
 		{ value: (p) => p.q.background, color: "--background" },
 		{ value: (p) => p.q.batch, color: "--batch" },
 		{ value: (p) => p.running, color: "--ok", dash: true },
 	], qMax, "jobs");
-	drawChart($("c-util"), [{ value: (p) => Math.max(0, p.util), color: "--ok", fill: true }], 100, "%");
+	drawChart($("c-util"), [{ value: (p) => p.util, color: "--ok" }], 100, "%");
 }
 
 let lastState = null;
@@ -457,7 +435,7 @@ function render(st) {
 
 async function poll() {
 	try {
-		const resp = await fetch("/admin/state", { cache: "no-store" });
+		const resp = await fetch("/admin/state", { cache: "no-store", signal: AbortSignal.timeout(5000) });
 		if (!resp.ok) throw new Error("HTTP " + resp.status);
 		const st = await resp.json();
 		lastState = st;
@@ -471,13 +449,15 @@ async function poll() {
 		$("conn").textContent = "disconnected (" + err.message + "), retrying";
 		$("conn").className = "conn down";
 		$("main").classList.add("stale");
-	}
+		$("health").textContent = "Unknown";
+		$("health").className = "badge down";
+	} finally { setTimeout(poll, document.hidden ? 10000 : POLL_MS); }
 }
 
 async function version() {
 	try {
-		const h = await (await fetch("/health", { cache: "no-store" })).json();
-		$("version").textContent = "gridcore " + h.version;
+		const h = await (await fetch("/health", { cache: "no-store", signal: AbortSignal.timeout(5000) })).json();
+		$("version").textContent = "vramancer " + h.version;
 	} catch (_) { /* shown once the daemon answers */ }
 }
 
@@ -485,7 +465,7 @@ $("show-requests").addEventListener("change", () => lastState && renderEvents(la
 window.addEventListener("resize", renderCharts);
 version();
 poll();
-setInterval(poll, POLL_MS);
+
 </script>
 </body>
 </html>

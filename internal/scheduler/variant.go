@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/residency"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/residency"
 )
 
 // admission is how a variant could be served right now.
@@ -20,13 +20,14 @@ const (
 	admReady                      // resident with a free slot
 	admHotReady                   // resident with a free slot, in interactive use
 	admUnloading                  // resident but being evicted
+	admPending                    // a different model is transitioning
 )
 
 func (a admission) String() string {
-	return [...]string{"cannot fit now", "needs evicting", "resident, slots busy", "fits in free VRAM", "loading", "resident", "resident, in interactive use", "unloading"}[a]
+	return [...]string{"cannot fit now", "needs evicting", "resident, slots busy", "fits in free VRAM", "loading", "resident", "resident, in interactive use", "unloading", "pending"}[a]
 }
 
-// admissionOf mirrors ensureLoaded without side effects.
+// admissionOf ranks resident models and eligible cold starts.
 func (s *Scheduler) admissionOf(id string, c job.Class, overdue bool, now time.Time) admission {
 	if ent, ok := s.res.Get(id); ok {
 		switch {
@@ -42,24 +43,11 @@ func (s *Scheduler) admissionOf(id string, c job.Class, overdue bool, now time.T
 			return admBusy
 		}
 	}
-	if !s.snapOK || s.loadHold(c, now) != "" {
+	a, _, _, _ := s.planLoad(s.specs[id], c, overdue, now)
+	if a == admPending {
 		return admNone
 	}
-	sp := s.specs[id]
-	need := s.needMB(sp)
-	if need > s.maxLoadableMB(sp) {
-		return admNone
-	}
-	avail := s.availableMB()
-	if need <= avail {
-		return admFree
-	}
-	if pending := s.pendingFreeMB(); need <= avail+pending {
-		return admEvict // memory is already on its way back
-	} else if s.res.VictimsFor(need-avail-pending, c, overdue, now) != nil {
-		return admEvict
-	}
-	return admNone
+	return a
 }
 
 // pickVariant commits a family job to one of its variants and reports
@@ -117,6 +105,21 @@ func (s *Scheduler) pickVariant(js *jobState, now time.Time) bool {
 		}
 	}
 	if pick == "" {
+		if s.fresh() {
+			possible := false
+			for _, id := range usable {
+				sp := s.specs[id]
+				if s.needMB(sp) <= s.capacityMB(sp) {
+					possible = true
+					break
+				}
+			}
+			if !possible {
+				s.fail(js, ErrModelTooLarge, "admission")
+				return false
+			}
+		}
+
 		if why := s.loadHold(c, now); why != "" {
 			js.reason = fmt.Sprintf("%s (%s: no variant resident)", why, js.job.Family)
 			return false

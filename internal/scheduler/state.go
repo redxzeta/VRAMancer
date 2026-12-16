@@ -6,9 +6,10 @@ import (
 )
 
 // State is the JSON document served at /admin/state and rendered by
-// `gridcore status`. It is a snapshot built inside the scheduler loop, so it
+// `vramancer status`. It is a snapshot built inside the scheduler loop, so it
 // is always internally consistent.
 type State struct {
+	Healthy  bool            `json:"healthy"`
 	Now      time.Time       `json:"now"`
 	Mode     string          `json:"mode"` // interactive | idle
 	GPU      GPUState        `json:"gpu"`
@@ -27,15 +28,11 @@ type GPUState struct {
 	UsedMB      int       `json:"used_mb"`      // measured, all processes
 	CommittedMB int       `json:"committed_mb"` // reservations + resident footprints + external
 	AvailableMB int       `json:"available_mb"` // budget - committed
-	ExternalMB  int       `json:"external_mb"`  // used by processes GridCore does not manage
+	ExternalMB  int       `json:"external_mb"`  // used by processes VRAMancer does not manage
 	UtilPct     int       `json:"util_pct"`
 	SnapshotAt  time.Time `json:"snapshot_at"`
-	// MemoryKind is dedicated or unified. On unified memory Pressure is the
-	// level the scheduler acts on (normal | warn | critical) and SwapUsedMB
-	// the host's swap in use.
-	MemoryKind string `json:"memory_kind,omitempty"`
-	Pressure   string `json:"pressure,omitempty"`
-	SwapUsedMB int    `json:"swap_used_mb,omitempty"`
+	Fresh       bool      `json:"fresh"`
+	Ownership   string    `json:"ownership"`
 	// Processes is every process in the latest snapshot, largest first.
 	// Always an array in JSON, [] rather than null when there are none.
 	Processes []GPUProcess `json:"processes"`
@@ -52,7 +49,7 @@ func (g GPUState) MarshalJSON() ([]byte, error) {
 }
 
 // GPUProcess is one process using the device. Model is the resident model
-// whose instance has the PID, empty for processes GridCore does not manage.
+// whose instance has the PID, empty for processes VRAMancer does not manage.
 type GPUProcess struct {
 	PID    int    `json:"pid"`
 	Name   string `json:"name"` // executable base name; "" if it can't be determined
@@ -63,7 +60,7 @@ type GPUProcess struct {
 // ResidentModel is one loaded (or loading) model.
 type ResidentModel struct {
 	ID              string    `json:"id"`
-	State           string    `json:"state"` // loading | ready | draining | stopping
+	State           string    `json:"state"` // loading | ready | draining | stopping | quarantined
 	Tier            string    `json:"tier"`  // pinned | hot | cold
 	VRAMMB          int       `json:"vram_mb"`
 	Measured        bool      `json:"measured"` // false while VRAMMB is an estimate/reservation
@@ -122,11 +119,10 @@ const (
 	EvDisabled  = "disabled"
 	EvEnabled   = "enabled"
 	EvMode      = "mode"
-	EvPreempt   = "preempt"  // background/batch step deferred because of interactive mode
-	EvThrash    = "thrash"   // a model keeps being reloaded: the working set does not fit
-	EvVariant   = "variant"  // a family request was given one of its variants
-	EvPressure  = "pressure" // host memory pressure changed (unified memory)
-	EvOOM       = "oom"      // running instances reported the device out of memory
+	EvPreempt   = "preempt" // background/batch step deferred because of interactive mode
+	EvThrash    = "thrash"  // a model keeps being reloaded: the working set does not fit
+	EvVariant   = "variant" // a family request was given one of its variants
+	EvOOM       = "oom"     // running instances reported the device out of memory
 	EvShutdown  = "shutdown"
 	eventBuffer = 100
 )

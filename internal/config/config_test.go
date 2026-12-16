@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/job"
 )
 
 const minimal = `
@@ -35,7 +35,7 @@ func TestParseAppliesDefaults(t *testing.T) {
 	if c.Server.Listen != "127.0.0.1:8080" {
 		t.Errorf("listen default = %q", c.Server.Listen)
 	}
-	if c.GPU.Device != "auto" || c.GPU.HeadroomMB != DefaultHeadroomMB("auto") || c.GPU.PollInterval != 500*time.Millisecond {
+	if c.GPU.Device != "nvidia:0" || c.GPU.HeadroomMB != 512 || c.GPU.PollInterval != 500*time.Millisecond {
 		t.Errorf("gpu defaults = %+v", c.GPU)
 	}
 	rt := c.Runtimes["llamacpp"]
@@ -69,17 +69,17 @@ func TestParseAppliesDefaults(t *testing.T) {
 func TestServerAllowedHosts(t *testing.T) {
 	cfg, err := Parse([]byte(minimal + `
 server:
-  listen: 0.0.0.0:8080
-  allowed_hosts: [gridcore.example.com, 192.168.1.5, 'fd00::5']
+  listen: 127.0.0.1:8080
+  allowed_hosts: [vramancer.example.com, 192.0.2.5, '2001:db8::5']
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Server.AllowedHosts) != 3 || cfg.Server.AllowedHosts[0] != "gridcore.example.com" {
+	if len(cfg.Server.AllowedHosts) != 3 || cfg.Server.AllowedHosts[0] != "vramancer.example.com" {
 		t.Fatalf("allowed_hosts = %v", cfg.Server.AllowedHosts)
 	}
 	for _, host := range []string{
-		"", "*", "*.example.com", "https://gridcore.example.com", "gridcore.example.com:8080", "[::1]",
+		"", "*", "*.example.com", "https://vramancer.example.com", "vramancer.example.com:8080", "[::1]",
 		"0.0.0.0", "::", "::ffff:0.0.0.0", "fe80::1%en0", "example.com/path", "user@example.com",
 		" example.com", "example.com\n", ".example.com", "example..com", "-example.com", "example-.com",
 	} {
@@ -102,7 +102,7 @@ func TestPollInterval(t *testing.T) {
 		{"unset", "", 500 * time.Millisecond, false},
 		{"zero uses default", "gpu: {poll_interval: 0s}", 500 * time.Millisecond, false},
 		{"positive", "gpu: {poll_interval: 250ms}", 250 * time.Millisecond, false},
-		{"smallest positive", "gpu: {poll_interval: 1ns}", time.Nanosecond, false},
+		{"smallest positive", "gpu: {poll_interval: 1ns}", 0, true},
 		{"negative second", "gpu: {poll_interval: -1s}", 0, true},
 		{"negative nanosecond", "gpu: {poll_interval: -1ns}", 0, true},
 	} {
@@ -192,57 +192,26 @@ func TestEvictionPolicy(t *testing.T) {
 	}
 }
 
-func TestParseEmptyIsValid(t *testing.T) {
-	c, err := Parse(nil)
-	if err != nil {
-		t.Fatalf("empty config should be valid: %v", err)
-	}
-	if len(c.Models) != 0 || len(c.Runtimes) != 0 {
-		t.Errorf("expected no models/runtimes, got %+v", c)
-	}
-}
-
 func TestParseRejectsUnknownKeys(t *testing.T) {
+	if _, err := Parse([]byte(minimal + "\n---\nserver: {}\n")); err == nil {
+		t.Fatal("accepted second document")
+	}
 	_, err := Parse([]byte("server:\n  listne: 127.0.0.1:1\n"))
 	if err == nil || !strings.Contains(err.Error(), "listne") {
 		t.Fatalf("expected unknown-field error, got %v", err)
 	}
 }
 
-func TestAppleDeviceHeadroom(t *testing.T) {
-	c, err := Parse([]byte(minimal + "gpu:\n  device: apple\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.GPU.HeadroomMB != 1024 {
-		t.Errorf("apple headroom = %d, want 1024", c.GPU.HeadroomMB)
-	}
-	c, err = Parse([]byte(minimal + "gpu:\n  device: apple\n  headroom_mb: 2048\n"))
-	if err != nil || c.GPU.HeadroomMB != 2048 {
-		t.Errorf("explicit headroom must win: %v %v", c.GPU.HeadroomMB, err)
-	}
-	if DefaultHeadroomMB("nvidia:0") != 512 || DefaultHeadroomMB("amdgpu:0") != 512 || DefaultHeadroomMB("simulation") != 512 {
-		t.Error("dedicated devices keep 512")
-	}
-}
-
-func TestValidDevice(t *testing.T) {
-	for d, want := range map[string]bool{
-		"auto": true, "apple": true, "simulation": true,
-		"nvidia:0": true, "nvidia:12": true, "amdgpu:0": true, "amdgpu:3": true,
-		"nvidia:": false, "amdgpu:": false, "amdgpu:-1": false, "amdgpu:x": false,
-		"amdgpu": false, "amd:0": false, "card1": false, "rocm:0": false,
-	} {
-		if got := validDevice(d); got != want {
-			t.Errorf("validDevice(%q) = %v, want %v", d, got, want)
+func TestUnsafeConfiguration(t *testing.T) {
+	for _, extra := range []string{"server: {listen: '0.0.0.0:8080'}", "server: {admin_listen: '[::]:8081'}", "gpu: {device: simulation}", "gpu: {device: nvidia:-1}", "gpu: {device: nvidia:65536}"} {
+		if _, err := Parse([]byte(minimal + extra)); err == nil {
+			t.Error(extra)
 		}
 	}
-	c, err := Parse([]byte(minimal + "gpu:\n  device: amdgpu:1\n"))
-	if err != nil || c.GPU.Device != "amdgpu:1" || c.GPU.HeadroomMB != 512 || c.GPU.Unified() {
-		t.Errorf("amdgpu:1: %+v %v", c.GPU, err)
-	}
-	if _, err := Parse([]byte(minimal + "gpu:\n  device: amdgpu:x\n")); err == nil || !strings.Contains(err.Error(), "amdgpu:<index>") {
-		t.Errorf("bad amdgpu index: %v, want an error naming amdgpu:<index>", err)
+	for _, args := range [][]string{{"--host", "0.0.0.0"}, {"--parallel=32"}, {"--model", "other"}, {"-ctk", "unknown"}} {
+		if validateArgs(args) == nil {
+			t.Error(args)
+		}
 	}
 }
 
@@ -367,6 +336,7 @@ func TestValidateErrors(t *testing.T) {
 
 func TestSimulationRuntimeNeedsNoPath(t *testing.T) {
 	src := `
+gpu: {device: simulation}
 runtimes:
   sim: {type: simulation}
 models:
@@ -430,17 +400,16 @@ func TestExampleConfigIsValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config.example.yaml must parse and validate: %v", err)
 	}
-	if len(c.Models) != 3 {
-		t.Errorf("example should define 3 models, got %d", len(c.Models))
+	if len(c.Models) != 1 {
+		t.Errorf("example should define 1 model, got %d", len(c.Models))
 	}
-	for _, name := range []string{"simulation.yaml", "apple-24gb.yaml"} {
-		if _, err := Load(filepath.Join("..", "..", "examples", name)); err != nil {
-			t.Errorf("examples/%s must parse and validate: %v", name, err)
-		}
+	if _, err := Load(filepath.Join("..", "..", "examples", "simulation.yaml")); err != nil {
+		t.Fatal(err)
 	}
 }
 
 const familyModels = `
+gpu: {device: simulation}
 runtimes:
   sim: {type: simulation}
 models:

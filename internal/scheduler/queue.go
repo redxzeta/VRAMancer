@@ -1,9 +1,12 @@
 package scheduler
 
-import "github.com/w512/gridcore/internal/job"
+import (
+	"slices"
 
-// queue holds waiting jobs, one FIFO per class. Classes are strictly
-// ordered; there is no cross-class aging.
+	"github.com/redxzeta/VRAMancer/internal/job"
+)
+
+// queue holds waiting jobs, one FIFO per class. The planner chooses among classes.
 type queue struct {
 	byClass map[job.Class][]*jobState
 }
@@ -25,7 +28,7 @@ func (q *queue) remove(js *jobState) bool {
 	list := q.byClass[js.job.Class]
 	for i, x := range list {
 		if x == js {
-			q.byClass[js.job.Class] = append(list[:i:i], list[i+1:]...)
+			q.byClass[js.job.Class] = slices.Delete(list, i, i+1)
 			return true
 		}
 	}
@@ -37,14 +40,6 @@ func (q *queue) remove(js *jobState) bool {
 func (q *queue) list(c job.Class) []*jobState { return q.byClass[c] }
 
 func (q *queue) len(c job.Class) int { return len(q.byClass[c]) }
-
-func (q *queue) total() int {
-	n := 0
-	for _, l := range q.byClass {
-		n += len(l)
-	}
-	return n
-}
 
 // all returns every waiting job, highest class first, FIFO within class.
 func (q *queue) all() []*jobState {

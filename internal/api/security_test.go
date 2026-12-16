@@ -2,15 +2,18 @@ package api
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/metrics"
-	"github.com/w512/gridcore/internal/scheduler"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/metrics"
+	"github.com/redxzeta/VRAMancer/internal/scheduler"
 )
 
 type securityScheduler struct{ calls []string }
@@ -21,7 +24,7 @@ func (s *securityScheduler) Submit(*job.Job) (*scheduler.Handle, error) {
 }
 func (s *securityScheduler) State() scheduler.State {
 	s.calls = append(s.calls, "state")
-	return scheduler.State{Mode: "test"}
+	return scheduler.State{Mode: "test", Healthy: true}
 }
 func (s *securityScheduler) LoadModel(string) error {
 	s.calls = append(s.calls, "load")
@@ -151,14 +154,14 @@ func TestAllowedRequestHosts(t *testing.T) {
 		{"localhost", "127.0.0.1:8080", "localhost:8080", nil, true},
 		{"case and trailing dot", "127.0.0.1:8080", "LOCALHOST.:8080", nil, true},
 		{"without port", "127.0.0.1:8080", "localhost", nil, true},
-		{"concrete LAN IP", "192.168.1.5:8080", "192.168.1.5:8080", nil, true},
-		{"concrete hostname", "gridcore.lan:8080", "GRIDCORE.LAN.:8080", nil, true},
-		{"concrete IPv6", "[fd00::5]:8080", "[fd00:0::5]:8080", nil, true},
+		{"concrete LAN IP", "192.0.2.5:8080", "192.0.2.5:8080", nil, true},
+		{"concrete hostname", "vramancer.example.com:8080", "VRAMANCER.EXAMPLE.COM.:8080", nil, true},
+		{"concrete IPv6", "[2001:db8::5]:8080", "[2001:db8:0::5]:8080", nil, true},
 		{"explicit proxy hostname", "127.0.0.1:8080", "proxy.example:443", []string{"Proxy.Example"}, true},
 		{"wildcard IPv4 is not a Host wildcard", "0.0.0.0:8080", "rebound.example:8080", nil, false},
 		{"wildcard IPv6 is not a Host wildcard", "[::]:8080", "rebound.example:8080", nil, false},
 		{"empty listen host is not a Host wildcard", ":8080", "rebound.example:8080", nil, false},
-		{"wildcard listen with explicit LAN IP", "0.0.0.0:8080", "192.168.1.5:8080", []string{"192.168.1.5"}, true},
+		{"wildcard listen with explicit LAN IP", "0.0.0.0:8080", "192.0.2.5:8080", []string{"192.0.2.5"}, true},
 		{"wildcard IPv4 literal", "0.0.0.0:8080", "0.0.0.0:8080", nil, false},
 		{"wildcard IPv6 literal", "[::]:8080", "[::]:8080", nil, false},
 		{"loopback DNS suffix", "127.0.0.1:8080", "127.0.0.1.untrusted.example:8080", nil, false},
@@ -208,5 +211,144 @@ func TestInferenceRequiresJSONBeforeScheduling(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type unreadBody struct{ t *testing.T }
+
+func (b unreadBody) Read([]byte) (int, error) {
+	b.t.Fatal("rejected request body read")
+	return 0, io.EOF
+}
+func (b unreadBody) Close() error { return nil }
+
+func TestAccessAndCapacityBeforeParsing(t *testing.T) {
+	spy := &securityScheduler{}
+	srv := New(parseCfg(t), metrics.New(), spy, "test")
+	token := newJobID() + newJobID()
+	infer := srv.InferenceHandler(token)
+	check := func(handler http.Handler, method, path, key string, want int) {
+		r := httptest.NewRequest(method, "http://127.0.0.1"+path, unreadBody{t})
+		r.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			r.Header.Set("Authorization", "Bearer "+key)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != want || want == 429 && w.Header().Get("Retry-After") == "" {
+			t.Fatalf("%s: %d", path, w.Code)
+		}
+	}
+	check(infer, "POST", "/v1/chat/completions", "", 401)
+	check(infer, "GET", "/v1/models", newJobID(), 401)
+	check(infer, "GET", "/v1/models", token, 200)
+	check(infer, "GET", "/admin/state", token, 404)
+	check(srv.AdminHandler(), "GET", "/v1/models", token, 404)
+	for range scheduler.MaxJobs {
+		if !srv.acquire(1) {
+			t.Fatal("missing capacity")
+		}
+	}
+	check(infer, "POST", "/v1/chat/completions", token, 429)
+	for range scheduler.MaxJobs {
+		srv.release(1)
+	}
+	if !srv.acquire(bodyBudget) {
+		t.Fatal("permit leak")
+	}
+	check(infer, "POST", "/v1/chat/completions", token, 429)
+	srv.release(bodyBudget)
+	if len(spy.calls) != 0 {
+		t.Fatal(spy.calls)
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSingleAttemptAndEmbeddingIntegrity(t *testing.T) {
+	l := newLive(t)
+	var attempts atomic.Int32
+	l.api.proxy.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		return nil, io.EOF
+	})
+	resp := l.post(t, "/v1/chat/completions", `{"model":"chat"}`, nil)
+	if code := errCode(t, resp); code != "upstream_unreachable" || attempts.Load() != 1 {
+		t.Fatal(code, attempts.Load())
+	}
+	for _, tc := range []struct {
+		indices string
+		status  int
+	}{
+		{`[{"index":0,"embedding":[1]}]`, 502},
+		{`[{"index":0,"embedding":[1]},{"index":0,"embedding":[2]}]`, 502},
+		{`[{"embedding":[1]},{"index":1,"embedding":[2]}]`, 502},
+		{`[{"index":0,"embedding":[1]},{"index":2,"embedding":[2]}]`, 502},
+		{`[{"index":1,"embedding":[2]},{"index":0,"embedding":[1]}]`, 200},
+	} {
+		l.api.proxy.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			r.Body.Close()
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":` + tc.indices + `}`))}, nil
+		})
+		resp = l.post(t, "/v1/embeddings", `{"model":"embed","input":["a","b"]}`, nil)
+		out := readJSON(t, resp)
+		if resp.StatusCode != tc.status {
+			t.Fatal(tc, out)
+		}
+		if tc.status == 200 && out["data"].([]any)[0].(map[string]any)["embedding"].([]any)[0] != float64(1) {
+			t.Fatal("lost upstream index")
+		}
+	}
+}
+
+func TestBoundedInputs(t *testing.T) {
+	cfg := parseCfg(t)
+	cfg.Policy.EmbeddingChunkSize = 1
+	for _, n := range []int{65, 1025} {
+		_, err := parse(t, cfg, job.Embedding, `{"model":"embed","input":[`+strings.Repeat(`"x",`, n-1)+`"x"]}`, nil)
+		if err == nil {
+			t.Fatal(n)
+		}
+	}
+	if _, err := parse(t, cfg, job.Chat, `{"model":"chat"}`, map[string]string{HeaderMaxWait: "9223372036854775807"}); err == nil {
+		t.Fatal("overflow accepted")
+	}
+	if _, err := readResponse(strings.NewReader("abcd"), 3); err == nil {
+		t.Fatal("oversize response accepted")
+	}
+}
+
+// A failure must interrupt an in-flight sibling and return both granted slots.
+func TestEmbeddingFailureCancelsSibling(t *testing.T) {
+	l := newLive(t)
+	started := make(chan struct{})
+	var calls atomic.Int32
+	l.api.proxy.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		r.Body.Close()
+		if calls.Add(1) == 1 {
+			close(started)
+			select {
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			case <-time.After(2 * time.Second):
+				t.Error("sibling not cancelled")
+				return nil, io.EOF
+			}
+		}
+		<-started
+		return &http.Response{StatusCode: 502, Body: io.NopCloser(strings.NewReader("private detail"))}, nil
+	})
+	resp := l.post(t, "/v1/embeddings", `{"model":"embed","input":["a","b","c","d","e"]}`, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != 502 || calls.Load() != 2 {
+		t.Fatal(resp.StatusCode, calls.Load())
+	}
+	state := l.sched.State()
+	if len(state.Running) != 0 || len(state.Queued) != 0 || len(state.Resident) != 1 || state.Resident[0].BusySlots != 0 {
+		t.Fatal("leaked slots", state)
 	}
 }

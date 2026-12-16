@@ -7,11 +7,11 @@ import (
 	"sort"
 	"time"
 
-	"github.com/w512/gridcore/internal/gpu"
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/residency"
-	"github.com/w512/gridcore/internal/runtime"
+	"github.com/redxzeta/VRAMancer/internal/gpu"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/residency"
+	"github.com/redxzeta/VRAMancer/internal/runtime"
 )
 
 // event is anything the loop reacts to. All mutation happens in handle().
@@ -19,16 +19,21 @@ type event interface{ isEvent() }
 
 type evSubmit struct{ js *jobState }
 type evStepDone struct {
+	owner *Handle
 	id    string
 	step  int
 	err   error
 	usage Usage
 }
-type evCancel struct{ id string }
+type evCancel struct {
+	id    string
+	owner *Handle
+}
 type evLoaded struct {
-	id   string
-	inst runtime.Instance
-	err  error
+	entry *residency.Entry
+	id    string
+	inst  runtime.Instance
+	err   error
 }
 type evDied struct {
 	id   string
@@ -40,9 +45,10 @@ type evStopped struct {
 	reason string
 }
 type evSnapshot struct {
-	snap  gpu.Snapshot
-	names map[int]string // pid -> executable name, for snap.Processes
-	err   error
+	generation uint64
+	snap       gpu.Snapshot
+	names      map[int]string // pid -> executable name, for snap.Processes
+	err        error
 }
 type evStateReq struct{ reply chan State }
 type evAdmin struct {
@@ -92,6 +98,10 @@ func (s *Scheduler) onSubmit(e evSubmit) {
 		js.handle.finish(ErrShuttingDown)
 		return
 	}
+	if len(s.jobs) >= MaxJobs || s.jobs[js.job.ID] != nil {
+		js.handle.finish(ErrOverloaded)
+		return
+	}
 	s.jobs[js.job.ID] = js
 	js.job.State = job.Queued
 	js.lastProgress = js.job.Enqueued // starvation is measured from arrival
@@ -101,7 +111,7 @@ func (s *Scheduler) onSubmit(e evSubmit) {
 
 func (s *Scheduler) onStepDone(e evStepDone) {
 	js, ok := s.jobs[e.id]
-	if !ok {
+	if !ok || js.handle != e.owner {
 		return // job already gone (e.g. crash cleanup); nothing to account
 	}
 	now := s.now()
@@ -166,7 +176,7 @@ func (s *Scheduler) onStepDone(e evStepDone) {
 
 func (s *Scheduler) onCancel(e evCancel) {
 	js, ok := s.jobs[e.id]
-	if !ok || js.failed {
+	if !ok || js.handle != e.owner || js.failed {
 		return
 	}
 	phase := "running"
@@ -184,7 +194,7 @@ func (s *Scheduler) fail(js *jobState, err error, outcome string) {
 		return
 	}
 	js.failed = true
-	js.failErr = err
+
 	s.q.remove(js)
 	switch {
 	case errors.Is(err, ErrQueueTimeout):
@@ -195,7 +205,7 @@ func (s *Scheduler) fail(js *jobState, err error, outcome string) {
 		s.event(EvCancel, js.job.ID, "")
 	default:
 		js.job.State = job.Failed
-		s.event(EvFail, js.job.ID, err.Error())
+		s.event(EvFail, js.job.ID, outcome)
 	}
 	s.m.JobsTotal.WithLabelValues(string(js.job.Class), string(js.job.Kind), outcome).Inc()
 	js.handle.finish(err)
@@ -222,14 +232,8 @@ func (s *Scheduler) failQueuedFor(id string, err error, outcome string) {
 }
 
 func (s *Scheduler) checkDeadlines() {
-	now := s.now()
 	for _, js := range s.q.all() {
-		if js.dispatched > 0 {
-			continue
-		}
-		if dl, ok := js.job.Deadline(); ok && !now.Before(dl) {
-			s.fail(js, ErrQueueTimeout, "timeout")
-		}
+		s.expired(js)
 	}
 }
 
@@ -251,18 +255,25 @@ func (s *Scheduler) recordUsage(modelID string, u Usage) {
 
 func (s *Scheduler) onLoaded(e evLoaded) {
 	ent, ok := s.res.Get(e.id)
-	if !ok {
-		// Entry vanished (shutdown raced the load). Do not leak the process.
-		if e.inst != nil {
+	if !ok || ent != e.entry || ent.State != residency.Loading {
+		// A late result cannot mutate or terminate a replacement.
+		if e.inst != nil && (!ok || ent.Instance != e.inst) {
 			go func() { _ = e.inst.Stop(context.Background()) }()
 		}
 		return
 	}
+	s.invalidate()
 	now := s.now()
 	dur := now.Sub(ent.LoadStarted)
 	if e.err != nil {
-		s.res.Remove(e.id)
-		s.ports.Release(ent.Port)
+		if e.inst != nil {
+			ent.Instance = e.inst
+			s.quarantine(ent)
+			go func() { <-e.inst.Done(); s.send(evDied{id: e.id, inst: e.inst}) }()
+		} else {
+			s.res.Remove(e.id)
+			s.ports.Release(ent.Port)
+		}
 		if s.shuttingDown && errors.Is(e.err, context.Canceled) {
 			// An intentional shutdown is not a load failure or breaker strike.
 			s.updateResidentGauge()
@@ -272,30 +283,18 @@ func (s *Scheduler) onLoaded(e evLoaded) {
 		if errors.Is(e.err, runtime.ErrLoadTimeout) {
 			outcome = "timeout"
 		}
-		s.event(EvLoadFail, e.id, e.err.Error())
-		attrs := []any{"model", e.id, "err", e.err, "took", dur, "reserved_mb", ent.VRAMMB}
-		var det runtime.Detailed
-		if errors.As(e.err, &det) {
-			attrs = append(attrs, "output", det.Tail())
-		}
-		s.log.Error("model load failed", attrs...)
-		// Out of memory means the admission size was wrong: forget the stored
-		// measurement so the next attempt starts from a fresh estimate, and
-		// remember to be more careful.
 		var oom runtime.OOMError
 		if errors.As(e.err, &oom) && oom.OOM() {
 			outcome = "oom"
-			if p, ok := s.store.Get(s.profileKey(ent.Spec)); ok && p.VRAMMB > 0 {
-				s.updateProfile(ent.Spec, func(p *model.Profile) { p.VRAMMB = 0 })
-				s.event(EvLoadFail, e.id, fmt.Sprintf("out of memory with reserved %d MB; stored profile (%d MB) discarded", ent.VRAMMB, p.VRAMMB))
-				s.log.Warn("profile discarded after OOM", "model", e.id, "profile_mb", p.VRAMMB, "reserved_mb", ent.VRAMMB)
-			}
+			s.holdOOM(ent, now, 1)
 		}
+		s.event(EvLoadFail, e.id, outcome)
+		s.log.Error("model load failed", "model", e.id, "reason", outcome, "took", dur)
 		s.m.ModelLoadsTotal.WithLabelValues(e.id, outcome).Inc()
 		// Jobs that triggered this load learn the real cause; only later
 		// arrivals see the breaker.
-		s.failQueuedFor(e.id, fmt.Errorf("%w: %v", ErrLoadFailed, e.err), "load_error")
-		s.recordFailure(e.id, "load failed: "+e.err.Error())
+		s.failQueuedFor(e.id, ErrLoadFailed, "load_error")
+		s.recordFailure(e.id, "load failed")
 		s.retryPreloadAfterFailure(ent.Spec, now)
 		s.updateResidentGauge()
 		return
@@ -308,9 +307,6 @@ func (s *Scheduler) onLoaded(e evLoaded) {
 		ent.LastUsed = now // never-used models are LRU-ordered by load time
 	}
 	s.updateProfile(ent.Spec, func(p *model.Profile) { p.ObserveLoad(dur) })
-	if p, ok := s.store.Get(s.profileKey(ent.Spec)); ok && p.VRAMMB > 0 {
-		ent.VRAMMB = p.VRAMMB
-	}
 	s.m.ModelLoadSeconds.WithLabelValues(e.id).Observe(dur.Seconds())
 	s.m.ModelLoadsTotal.WithLabelValues(e.id, "ok").Inc()
 	s.event(EvLoaded, e.id, fmt.Sprintf("%.1fs pid=%d addr=%s", dur.Seconds(), e.inst.PID(), e.inst.Addr()))
@@ -330,14 +326,17 @@ func (s *Scheduler) onDied(e evDied) {
 	if !ok || ent.Instance != e.inst || ent.State == residency.Stopping {
 		return // expected exit (we stopped it) or already replaced
 	}
+	if ent.State == residency.Quarantined {
+		s.onStopped(evStopped{id: e.id, inst: e.inst, reason: "verified exit"})
+		return
+	}
+	delete(s.ooms, e.inst)
 	s.res.Remove(e.id)
 	s.ports.Release(ent.Port)
-	s.externalSettle = externalSettleSnapshots
+	s.settleUntil = time.Now().Add(time.Second)
+	s.invalidate()
 	s.m.InstanceCrashes.WithLabelValues(e.id).Inc()
 	detail := "process exited"
-	if err := e.inst.Err(); err != nil {
-		detail = err.Error()
-	}
 	s.event(EvCrash, e.id, detail)
 	s.log.Error("model instance died", "model", e.id, "detail", detail)
 	s.recordFailure(e.id, "crash: "+detail)
@@ -360,9 +359,17 @@ func (s *Scheduler) onStopped(e evStopped) {
 	if !ok || ent.Instance != e.inst {
 		return
 	}
+	select {
+	case <-e.inst.Done():
+	default:
+		s.quarantine(ent)
+		return
+	}
+	delete(s.ooms, e.inst)
 	s.res.Remove(e.id)
 	s.ports.Release(ent.Port)
-	s.externalSettle = externalSettleSnapshots
+	s.settleUntil = time.Now().Add(time.Second)
+	s.invalidate()
 	s.m.ModelEvictions.WithLabelValues(e.id, e.reason).Inc()
 	s.event(EvUnloaded, e.id, e.reason)
 	s.log.Info("model unloaded", "model", e.id, "reason", e.reason)
@@ -372,15 +379,17 @@ func (s *Scheduler) onStopped(e evStopped) {
 	s.updateResidentGauge()
 }
 
-// externalSettleSnapshots is how many polls after an instance disappears
-// its memory may still show up as unattributed. One covers a snapshot that
-// was already in flight; the second covers driver teardown lag.
-const externalSettleSnapshots = 2
+func (s *Scheduler) quarantine(ent *residency.Entry) {
+	ent.State = residency.Quarantined
+	ent.Evicting = false
+	s.event(EvFail, ent.ID, "exit unverified; reservation retained")
+	s.failQueuedFor(ent.ID, ErrInstanceFailed, "quarantined")
+}
 
 // stopEntry transitions a drained entry to Stopping and stops it
 // asynchronously. Callers guarantee Running == 0 (invariant #1).
 func (s *Scheduler) stopEntry(ent *residency.Entry, reason string) {
-	if ent.State == residency.Stopping || ent.Instance == nil {
+	if ent.State == residency.Stopping || ent.State == residency.Quarantined || ent.Instance == nil {
 		return
 	}
 	if ent.Running > 0 {
@@ -395,91 +404,16 @@ func (s *Scheduler) stopEntry(ent *residency.Entry, reason string) {
 		if err := inst.Stop(context.Background()); err != nil {
 			s.log.Warn("instance stop", "model", id, "err", err)
 		}
-		reservation.Release()
-		s.send(evStopped{id: id, inst: inst, reason: reason})
+		select {
+		case <-inst.Done():
+			reservation.Release()
+		default:
+		}
+		if !s.send(evStopped{id: id, inst: inst, reason: reason}) {
+			<-inst.Done()
+			reservation.Release()
+		}
 	}()
-}
-
-// ---- GPU ----
-
-func (s *Scheduler) onSnapshot(e evSnapshot) {
-	s.polling = false
-	if e.err != nil {
-		// Log the first failure and then every 20th (10s at the default
-		// poll interval) so a broken nvidia-smi does not flood the journal.
-		s.snapFailures++
-		if s.snapFailures == 1 || s.snapFailures%20 == 0 {
-			s.log.Warn("gpu snapshot failed", "err", e.err, "consecutive", s.snapFailures)
-		}
-		return
-	}
-	if s.snapFailures > 0 {
-		s.log.Info("gpu snapshot recovered", "after_failures", s.snapFailures)
-		s.snapFailures = 0
-	}
-	s.snap = e.snap
-	s.procNames = e.names
-	s.snapOK = true
-	if s.gpuName == "" {
-		s.gpuName = e.snap.Name
-		s.migrateProfiles()
-	}
-
-	ours := 0
-	transient := false // an instance is appearing or disappearing
-	for _, ent := range s.res.All() {
-		if ent.State == residency.Loading {
-			transient = true
-			continue
-		}
-		if ent.State == residency.Stopping {
-			transient = true
-		}
-		if ent.Instance == nil {
-			continue
-		}
-		mb := e.snap.UsedByPID(ent.Instance.PID())
-		ours += mb
-		if mb <= 0 {
-			continue
-		}
-		if !ent.Measured || mb > ent.VRAMMB {
-			ent.VRAMMB = mb
-		}
-		ent.Measured = true
-		s.updateProfile(ent.Spec, func(p *model.Profile) { p.ObserveVRAM(mb) })
-	}
-	// Memory we cannot attribute to our own instances is "external". While
-	// an instance is loading its growing footprint would land there; while
-	// one is stopping (and for a couple of polls after it is gone) the
-	// driver may still report its memory as used after the process has left
-	// the per-PID list. In both cases hold the last known value rather than
-	// mistake our own memory for someone else's and evict a neighbour to
-	// make room for it. A drop is always real and is taken immediately.
-	if s.externalSettle > 0 {
-		s.externalSettle--
-		transient = true
-	}
-	ext := e.snap.UsedMB - ours
-	if ext < 0 {
-		ext = 0
-	}
-	if !transient || ext < s.externalMB {
-		s.externalMB = ext
-	}
-
-	now := s.now()
-	s.updatePressure(e.snap.Pressure, now)
-	s.checkOOMs(now)
-	s.relievePressure(now)
-
-	mb := func(v int) float64 { return float64(v) * 1024 * 1024 }
-	s.m.GPUVRAMUsedBytes.Set(mb(e.snap.UsedMB))
-	s.m.GPUVRAMTotalBytes.Set(mb(s.budgetMB()))
-	s.m.GPUVRAMReserved.Set(mb(s.reservedMB()))
-	if e.snap.UtilPct >= 0 {
-		s.m.GPUUtilization.Set(float64(e.snap.UtilPct))
-	}
 }
 
 // ---- admin ----
@@ -496,8 +430,8 @@ func (s *Scheduler) onAdmin(e evAdmin) error {
 		if err != nil {
 			return err
 		}
-		if status == "waiting" {
-			return errors.New("insufficient VRAM and nothing evictable")
+		if status != "loading" && status != "ready" {
+			return errors.New("load temporarily unavailable")
 		}
 		return nil
 	case "unload":
@@ -594,49 +528,17 @@ func (s *Scheduler) event(kind, subject, detail string) {
 }
 
 func (s *Scheduler) profileKey(sp *model.Spec) string {
-	return sp.ProfileKey(s.binaryIDs[sp.Runtime], s.gpuName)
-}
-
-// migrateProfiles carries measurements from a binary path/mtime/size identity
-// to the runtime's reported build id. Both keys use the current profile schema
-// and preserve runtime defaults and model argv. Older schemas that omitted
-// defaults or sorted argv are not migrated: their launch settings are unknown.
-func (s *Scheduler) migrateProfiles() {
-	for _, id := range sortedSpecIDs(s.specs) {
-		sp := s.specs[id]
-		legacy := binaryID(s.cfg.Runtimes[sp.Runtime])
-		if legacy == s.binaryIDs[sp.Runtime] {
-			continue // the runtime reports no version; keys are unchanged
-		}
-		old, ok := s.store.Get(sp.ProfileKey(legacy, s.gpuName))
-		if !ok {
-			continue
-		}
-		if _, have := s.store.Get(s.profileKey(sp)); have {
-			continue
-		}
-		s.updateProfile(sp, func(p *model.Profile) {
-			p.VRAMMB, p.LoadMS, p.GenTPS, p.PromptTPS = old.VRAMMB, old.LoadMS, old.GenTPS, old.PromptTPS
-			p.Samples, p.UpdatedAt = old.Samples, old.UpdatedAt
-		})
-		s.log.Info("profile carried over to the runtime build key", "model", id, "runtime", s.binaryIDs[sp.Runtime], "vram_mb", old.VRAMMB)
-	}
+	return s.profileKeys[sp.ID]
 }
 
 // updateProfile applies fn to sp's profile, recording which runtime build
 // and GPU it belongs to.
 func (s *Scheduler) updateProfile(sp *model.Spec, fn func(*model.Profile)) {
 	rt, gpuName := s.binaryIDs[sp.Runtime], s.gpuName
-	err := s.store.Update(sp.ProfileKey(rt, gpuName), sp.ID, func(p *model.Profile) {
+	s.store.Update(s.profileKey(sp), sp.ID, func(p *model.Profile) {
 		p.Runtime, p.GPU = rt, gpuName
 		fn(p)
 	})
-	// Updates arrive with every GPU snapshot: report a broken file once,
-	// not twice a second.
-	if err != nil && !s.profileErr {
-		s.log.Warn("profile update failed; measurements are kept in memory only", "model", sp.ID, "err", err)
-	}
-	s.profileErr = err != nil
 }
 
 func (s *Scheduler) updateResidentGauge() {

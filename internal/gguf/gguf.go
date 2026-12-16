@@ -58,6 +58,9 @@ type TensorInfo struct {
 func (t TensorInfo) Elements() uint64 {
 	n := uint64(1)
 	for _, d := range t.Dims {
+		if d == 0 || n > math.MaxUint64/d {
+			return 0
+		}
 		n *= d
 	}
 	return n
@@ -66,12 +69,11 @@ func (t TensorInfo) Elements() uint64 {
 // Bytes is the on-disk (and in-VRAM) size of the tensor.
 func (t TensorInfo) Bytes() uint64 {
 	bs, ok := blockSizes[t.Type]
-	if !ok {
-		// Unknown quant: assume 1 byte/element, which is pessimistic for
-		// any sub-8-bit type and roughly right for Q8.
-		return t.Elements()
+	n := t.Elements()
+	if !ok || n == 0 || n%bs.elems != 0 || n/bs.elems > math.MaxUint64/bs.bytes {
+		return 0
 	}
-	return t.Elements() / bs.elems * bs.bytes
+	return n / bs.elems * bs.bytes
 }
 
 // File is a parsed header.
@@ -121,7 +123,7 @@ func Parse(r io.ReadSeeker) (*File, error) {
 		var t TensorInfo
 		t.Name = p.str()
 		nd := p.u32()
-		if nd > 8 {
+		if nd == 0 || nd > 8 {
 			return nil, fmt.Errorf("gguf: tensor %q has %d dims", t.Name, nd)
 		}
 		t.Dims = make([]uint64, nd)
@@ -228,15 +230,6 @@ func (f *File) Tensor(name string) (TensorInfo, bool) {
 	return TensorInfo{}, false
 }
 
-// TotalBytes sums all tensor sizes.
-func (f *File) TotalBytes() uint64 {
-	var n uint64
-	for _, t := range f.Tensors {
-		n += t.Bytes()
-	}
-	return n
-}
-
 func toUint(v any) (uint64, bool) {
 	switch x := v.(type) {
 	case uint64:
@@ -297,6 +290,10 @@ func (p *parser) str() string {
 // skip discards n bytes, seeking when possible.
 func (p *parser) skip(n uint64) {
 	if p.err != nil {
+		return
+	}
+	if n > 1<<32 {
+		p.err = errors.New("invalid GGUF offset")
 		return
 	}
 	// Drain the bufio buffer first, then seek the underlying reader.
@@ -360,6 +357,10 @@ func (p *parser) value(typ uint32) any {
 		if p.err != nil {
 			return nil
 		}
+		if et == typeArray || n > 1<<26 {
+			p.err = errors.New("unsupported nested or excessive array")
+			return nil
+		}
 		if n > maxArrayKeep {
 			p.skipArray(et, n)
 			return Skipped{Len: n, ElemType: et}
@@ -379,16 +380,12 @@ func (p *parser) skipArray(et uint32, n uint64) {
 		p.skip(sz * n)
 		return
 	}
-	// Strings (or nested arrays): must walk element by element.
+	// Walk variable-length strings individually.
 	for i := uint64(0); i < n && p.err == nil; i++ {
 		switch et {
 		case typeString:
 			l := p.u64()
 			p.skip(l)
-		case typeArray:
-			iet := p.u32()
-			in := p.u64()
-			p.skipArray(iet, in)
 		default:
 			p.err = errors.New("cannot skip array element type")
 		}
@@ -433,18 +430,6 @@ var blockSizes = map[uint32]blockSize{
 	34: {256, 54},  // TQ1_0
 	35: {256, 66},  // TQ2_0
 	39: {32, 17},   // MXFP4
-}
-
-// TypeName returns a readable ggml type name.
-func TypeName(t uint32) string {
-	names := map[uint32]string{0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 9: "Q8_1",
-		10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS",
-		19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32", 27: "I64",
-		28: "F64", 29: "IQ1_M", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4"}
-	if n, ok := names[t]; ok {
-		return n
-	}
-	return fmt.Sprintf("type%d", t)
 }
 
 // CacheTypeBytes returns bytes per element for a llama.cpp KV cache type

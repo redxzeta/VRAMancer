@@ -12,13 +12,11 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
-	"syscall"
 	"time"
 
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/scheduler"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/scheduler"
 )
 
 // keepaliveAfter is how long a streaming request may sit in the queue before
@@ -38,8 +36,9 @@ func newProxy() *proxy {
 	return &proxy{client: &http.Client{
 		// No overall timeout: generations can run for minutes and streaming
 		// responses stay open. Cancellation comes from the request context.
-		Transport: &http.Transport{
-			DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{ResponseHeaderTimeout: 5 * time.Minute, MaxResponseHeaderBytes: 64 << 10,
+			DialContext: dialRuntime,
 			// llama-server (cpp-httplib) closes a keep-alive connection after
 			// a handful of requests and a few idle seconds; reusing one that
 			// the server already closed cost us a failed request each time.
@@ -51,30 +50,49 @@ func newProxy() *proxy {
 	}}
 }
 
-// doWithRetry sends a request whose body is replayable and retries once
-// when the transport fails before any response arrived (typically a
-// keep-alive connection the server closed underneath us).
-func (p *proxy) doWithRetry(ctx context.Context, method, url string, body []byte, hdr http.Header) (*http.Response, error) {
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
-		if err != nil {
-			return nil, err
-		}
-		for k, v := range hdr {
-			req.Header[k] = v
-		}
-		resp, err := p.client.Do(req)
-		if err == nil {
-			return resp, nil
-		}
-		lastErr = err
-		if ctx.Err() != nil || !isRetryableTransport(err) {
-			break
-		}
-		slog.Warn("upstream transport error, retrying once", "url", url, "err", err)
+// Bound inactivity independently of stream duration. Reset before each
+// read so healthy long-running generations have no overall time limit.
+type runtimeConn struct{ net.Conn }
+
+func dialRuntime(ctx context.Context, network, address string) (net.Conn, error) {
+	c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
 	}
-	return nil, lastErr
+	return runtimeConn{c}, nil
+}
+
+func (c runtimeConn) Read(p []byte) (int, error) {
+	if err := c.SetReadDeadline(time.Now().Add(5 * time.Minute)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(p)
+}
+
+func (c runtimeConn) Write(p []byte) (int, error) {
+	if err := c.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Write(p)
+}
+
+func (p *proxy) post(ctx context.Context, url string, body []byte, hdr http.Header) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header = hdr
+	return p.client.Do(req)
+}
+
+const maxResponse = 16 << 20
+
+func readResponse(body io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if int64(len(b)) > limit {
+		return nil, errors.New("runtime response too large")
+	}
+	return b, err
 }
 
 // logUpstreamErr logs a failed upstream call; a client that went away is
@@ -87,14 +105,6 @@ func logUpstreamErr(ctx context.Context, addr, path string, err error) {
 	slog.Warn("upstream unreachable", "addr", addr, "path", path, "err", err)
 }
 
-func isRetryableTransport(err error) bool {
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
-		return true
-	}
-	s := err.Error()
-	return strings.Contains(s, "connection reset") || strings.Contains(s, "EOF") || strings.Contains(s, "broken pipe") || strings.Contains(s, "server closed idle connection")
-}
-
 // inference is the shared handler for the three OpenAI endpoints.
 func (s *Server) inference(kind job.Kind) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -102,6 +112,19 @@ func (s *Server) inference(kind job.Kind) http.HandlerFunc {
 			WriteError(w, http.StatusServiceUnavailable, "server_error", "no_scheduler", "scheduler not running")
 			return
 		}
+		n := r.ContentLength
+		if n < 0 {
+			n = s.MaxBodyBytes
+		}
+		if n > s.MaxBodyBytes {
+			WriteError(w, 413, "invalid_request_error", "body_too_large", "request too large")
+			return
+		}
+		if !s.acquire(n) {
+			overload(w)
+			return
+		}
+		defer s.release(n)
 		req, aerr := parseInferenceRequest(r, kind, s.cfg, s.MaxBodyBytes)
 		if aerr != nil {
 			WriteError(w, aerr.status, aerr.typ, aerr.code, aerr.msg)
@@ -119,10 +142,10 @@ func (s *Server) inference(kind job.Kind) http.HandlerFunc {
 		h, err := s.sched.Submit(j)
 		if err != nil {
 			if errors.Is(err, scheduler.ErrShuttingDown) {
-				WriteError(w, http.StatusServiceUnavailable, "server_error", "shutting_down", "GridCore is shutting down")
+				WriteError(w, http.StatusServiceUnavailable, "server_error", "shutting_down", "VRAMancer is shutting down")
 				return
 			}
-			WriteError(w, http.StatusBadRequest, "invalid_request_error", "submit_failed", err.Error())
+			WriteError(w, http.StatusBadRequest, "invalid_request_error", "submit_failed", "invalid request")
 			return
 		}
 		w.Header().Set(HeaderJobID, j.ID)
@@ -132,7 +155,7 @@ func (s *Server) inference(kind job.Kind) http.HandlerFunc {
 			w.Header().Set(HeaderModel, req.modelID)
 		}
 
-		if req.steps == 1 {
+		if kind != job.Embedding {
 			s.single(w, r, req, h)
 		} else {
 			s.chunked(w, r, req, h)
@@ -156,10 +179,21 @@ func (s *Server) single(w http.ResponseWriter, r *http.Request, req *inferenceRe
 	} else {
 		// Headers are gone (SSE keep-alive started); report the wait as a
 		// comment so streaming clients can still show it.
-		_, _ = fmt.Fprintf(w, ": gridcore queue_ms=%d model=%s\n\n", g.Queued.Milliseconds(), g.Model)
-		_ = http.NewResponseController(w).Flush()
+		if err := comment(w, fmt.Sprintf(": vramancer queue_ms=%d model=%s\n\n", g.Queued.Milliseconds(), g.Model)); err != nil {
+			h.StepDone(g.Step, err, scheduler.Usage{})
+			return
+		}
 	}
-	res := s.proxy.forward(r.Context(), w, committed, g.Addr, r.URL.Path, req.marshalBody(), req.stream)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-h.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	res := s.proxy.forward(ctx, w, committed, g.Addr, r.URL.Path, req.marshalBody(), req.stream)
 	h.StepDone(g.Step, res.err, res.usage)
 }
 
@@ -180,29 +214,36 @@ func (s *Server) chunked(w http.ResponseWriter, r *http.Request, req *inferenceR
 		queued   time.Duration
 		gotFirst bool
 	)
-	ctx := r.Context()
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
 
 	runChunk := func(g scheduler.Grant) {
 		defer wg.Done()
 		lo := g.Step * size
 		hi := min(lo+size, len(req.input))
-		body := req.chunkBody(lo, hi)
+		var body []byte
+		if len(req.input) == 0 {
+			body = req.marshalBody()
+			hi = 1
+		} else {
+			body = req.chunkBody(lo, hi)
+		}
 		var out struct {
 			Data  []embeddingItem `json:"data"`
 			Usage embeddingUsage  `json:"usage"`
 			Model string          `json:"model"`
 		}
-		status, raw, err := s.proxy.call(ctx, g.Addr, r.URL.Path, body)
+		status, raw, err := s.proxy.call(ctx, g.Addr, r.URL.Path, body, maxResponse/int64(req.steps))
 		var u scheduler.Usage
 		switch {
 		case err != nil:
 		case status/100 != 2:
-			err = &upstreamError{status: status, body: raw}
-		case json.Unmarshal(raw, &out) != nil:
-			err = fmt.Errorf("upstream returned invalid embeddings JSON")
+			err = &upstreamError{status: status}
+		case json.Unmarshal(raw, &out) != nil || !validEmbeddings(out.Data, hi-lo):
+			err = errors.New("invalid embedding response")
 		default:
 			for i := range out.Data {
-				out.Data[i].Index = lo + i
+				out.Data[i].Index += lo
 			}
 			u = scheduler.Usage{PromptTokens: out.Usage.PromptTokens}
 			mu.Lock()
@@ -213,6 +254,7 @@ func (s *Server) chunked(w http.ResponseWriter, r *http.Request, req *inferenceR
 			mu.Lock()
 			if firstErr == nil {
 				firstErr = err
+				cancel()
 			}
 			mu.Unlock()
 		}
@@ -231,6 +273,7 @@ func (s *Server) chunked(w http.ResponseWriter, r *http.Request, req *inferenceR
 			wg.Add(1)
 			go runChunk(g)
 		case <-h.Done():
+			cancel()
 			wg.Wait()
 			abandon(h, h.Err()) // grants delivered before the failure must not leak slots
 			if err := h.Err(); err != nil {
@@ -262,9 +305,7 @@ func (s *Server) chunked(w http.ResponseWriter, r *http.Request, req *inferenceR
 			}
 			sort.Slice(data, func(i, j int) bool { return data[i].Index < data[j].Index })
 			w.Header().Set(HeaderQueueMS, strconv.FormatInt(queued.Milliseconds(), 10))
-			writeJSON(w, http.StatusOK, map[string]any{
-				"object": "list", "data": data, "model": model, "usage": usage,
-			})
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data, "model": model, "usage": usage})
 			return
 		}
 	}
@@ -274,6 +315,26 @@ type embeddingItem struct {
 	Object    string          `json:"object"`
 	Index     int             `json:"index"`
 	Embedding json.RawMessage `json:"embedding"`
+}
+
+func (i *embeddingItem) UnmarshalJSON(raw []byte) error {
+	type item embeddingItem
+	i.Index = -1
+	return json.Unmarshal(raw, (*item)(i))
+}
+
+func validEmbeddings(data []embeddingItem, n int) bool {
+	if len(data) != n {
+		return false
+	}
+	seen := make([]bool, n)
+	for _, v := range data {
+		if v.Index < 0 || v.Index >= n || seen[v.Index] || len(v.Embedding) == 0 || (v.Embedding[0] != '[' && v.Embedding[0] != '"') {
+			return false
+		}
+		seen[v.Index] = true
+	}
+	return true
 }
 
 type embeddingUsage struct {
@@ -312,8 +373,6 @@ func waitGrant(w http.ResponseWriter, r *http.Request, req *inferenceRequest, h 
 		}
 	}()
 	var tickC <-chan time.Time
-	rc := http.NewResponseController(w)
-
 	for {
 		select {
 		case g = <-h.Grants():
@@ -332,39 +391,41 @@ func waitGrant(w http.ResponseWriter, r *http.Request, req *inferenceRequest, h 
 			w.Header().Set("X-Accel-Buffering", "no")
 			w.WriteHeader(http.StatusOK)
 			committed = true
-			_, _ = io.WriteString(w, ": gridcore queued\n\n")
-			_ = rc.Flush()
+			if err := comment(w, ": vramancer queued\n\n"); err != nil {
+				h.Cancel()
+				<-h.Done()
+				return scheduler.Grant{}, true, scheduler.ErrCancelled
+			}
 			tick = time.NewTicker(keepaliveEvery)
 			tickC = tick.C
 		case <-tickC:
-			_, _ = io.WriteString(w, ": gridcore queued\n\n")
-			_ = rc.Flush()
+			if err := comment(w, ": vramancer queued\n\n"); err != nil {
+				h.Cancel()
+				<-h.Done()
+				return scheduler.Grant{}, true, scheduler.ErrCancelled
+			}
 		case <-r.Context().Done():
 			// Client went away. Tell the scheduler and wait until it has
 			// stopped dispatching; grants that were already on their way are
 			// handed back so no slot leaks.
 			h.Cancel()
-			settle := time.NewTimer(10 * time.Second)
-			defer settle.Stop()
-			for {
-				select {
-				case g := <-h.Grants():
-					h.StepDone(g.Step, scheduler.ErrCancelled, scheduler.Usage{})
-				case <-h.Done():
-					return scheduler.Grant{}, committed, scheduler.ErrCancelled
-				case <-settle.C:
-					return scheduler.Grant{}, committed, scheduler.ErrCancelled
-				}
-			}
+			<-h.Done()
+			return scheduler.Grant{}, committed, scheduler.ErrCancelled
 		}
 	}
 }
 
+func comment(w http.ResponseWriter, text string) error {
+	if _, err := io.WriteString(w, text); err != nil {
+		return err
+	}
+	return http.NewResponseController(w).Flush()
+}
+
 // stepResult is the outcome of one forwarded request.
 type stepResult struct {
-	status int
-	usage  scheduler.Usage
-	err    error // transport failure or non-2xx upstream
+	usage scheduler.Usage
+	err   error // transport failure or non-2xx upstream
 }
 
 // forward sends body to addr+path and relays the response to w. When
@@ -375,65 +436,48 @@ func (p *proxy) forward(ctx context.Context, w http.ResponseWriter, committed bo
 	if stream {
 		hdr.Set("Accept", "text/event-stream")
 	}
-	resp, err := p.doWithRetry(ctx, http.MethodPost, "http://"+addr+path, body, hdr)
+	resp, err := p.post(ctx, "http://"+addr+path, body, hdr)
 	if err != nil {
 		logUpstreamErr(ctx, addr, path, err)
 		if !committed {
-			if ctx.Err() == nil {
-				WriteError(w, http.StatusBadGateway, "server_error", "upstream_unreachable", "inference runtime did not respond: "+err.Error())
-			}
+			WriteError(w, http.StatusBadGateway, "server_error", "upstream_unreachable", "inference runtime did not respond")
 		} else {
-			writeSSEError(w, "upstream_unreachable", err.Error())
+			writeSSEError(w, "upstream_unreachable", "inference runtime unavailable")
 		}
 		return stepResult{err: err}
 	}
 	defer resp.Body.Close()
-	res := stepResult{status: resp.StatusCode}
+	res := stepResult{}
 	rc := http.NewResponseController(w)
 
-	if committed {
-		// Headers are out already. Relay SSE bytes, or wrap an error.
-		if resp.StatusCode/100 != 2 {
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-			writeSSEError(w, "upstream_error", fmt.Sprintf("upstream %d: %s", resp.StatusCode, bytes.TrimSpace(raw)))
-			res.err = &upstreamError{status: resp.StatusCode, body: raw}
-			return res
-		}
-		res.usage, res.err = relay(w, rc, resp.Body)
-		return res
-	}
-
-	// Pass upstream status and content headers through.
-	for _, hname := range []string{"Content-Type", "Cache-Control", "X-Accel-Buffering"} {
-		if v := resp.Header.Get(hname); v != "" {
-			w.Header().Set(hname, v)
-		}
-	}
 	if resp.StatusCode/100 != 2 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(raw)
-		res.err = &upstreamError{status: resp.StatusCode, body: raw}
+		res.err = &upstreamError{status: resp.StatusCode}
+		if committed {
+			writeSSEError(w, "upstream_error", "runtime rejected request")
+		} else {
+			writeUpstreamError(w, res.err)
+		}
 		return res
 	}
 	if stream {
-		w.WriteHeader(resp.StatusCode)
+		if !committed {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(200)
+		}
 		res.usage, res.err = relay(w, rc, resp.Body)
 		return res
 	}
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		res.err = err
-		if ctx.Err() == nil {
-			WriteError(w, http.StatusBadGateway, "server_error", "upstream_read_failed", err.Error())
-		}
+	raw, err := readResponse(resp.Body, maxResponse)
+	if err != nil || !json.Valid(raw) {
+		res.err = errors.New("invalid runtime response")
+		writeUpstreamError(w, res.err)
 		return res
 	}
 	res.usage = extractUsage(raw)
+	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(raw)
+	_, res.err = w.Write(raw)
 	return res
 }
 
@@ -451,7 +495,9 @@ func relay(w http.ResponseWriter, rc *http.ResponseController, body io.Reader) (
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return last.usage(), werr
 			}
-			_ = rc.Flush()
+			if err := rc.Flush(); err != nil {
+				return last.usage(), err
+			}
 		}
 		if err == io.EOF {
 			return last.usage(), nil
@@ -499,14 +545,14 @@ func (t *sseTail) usage() scheduler.Usage {
 }
 
 // call performs a request and returns status and body (chunked embeddings).
-func (p *proxy) call(ctx context.Context, addr, path string, body []byte) (int, []byte, error) {
-	resp, err := p.doWithRetry(ctx, http.MethodPost, "http://"+addr+path, body, http.Header{"Content-Type": {"application/json"}})
+func (p *proxy) call(ctx context.Context, addr, path string, body []byte, limit int64) (int, []byte, error) {
+	resp, err := p.post(ctx, "http://"+addr+path, body, http.Header{"Content-Type": {"application/json"}})
 	if err != nil {
 		logUpstreamErr(ctx, addr, path, err)
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := readResponse(resp.Body, limit)
 	return resp.StatusCode, raw, err
 }
 
@@ -536,7 +582,6 @@ func extractUsage(raw []byte) scheduler.Usage {
 // upstreamError carries a non-2xx runtime response.
 type upstreamError struct {
 	status int
-	body   []byte
 }
 
 func (e *upstreamError) Error() string { return fmt.Sprintf("upstream status %d", e.status) }
@@ -547,26 +592,23 @@ func (e *upstreamError) StatusCode() int { return e.status }
 
 func writeUpstreamError(w http.ResponseWriter, err error) {
 	var up *upstreamError
-	if errors.As(err, &up) {
-		ct := "application/json"
-		if !json.Valid(up.body) {
-			ct = "text/plain"
-		}
-		w.Header().Set("Content-Type", ct)
-		w.WriteHeader(up.status)
-		_, _ = w.Write(up.body)
-		return
+	status := 502
+	if errors.As(err, &up) && up.status >= 400 && up.status <= 599 {
+		status = up.status
 	}
-	WriteError(w, http.StatusBadGateway, "server_error", "upstream_error", err.Error())
+	WriteError(w, status, "server_error", "upstream_error", "inference runtime failed")
 }
 
 // writeJobError maps scheduler outcomes to HTTP.
 func writeJobError(w http.ResponseWriter, committed bool, err error) {
-	status, code, msg := http.StatusInternalServerError, "internal_error", err.Error()
+	status, code, msg := http.StatusInternalServerError, "internal_error", "inference unavailable"
 	typ := "server_error"
 	switch {
 	case errors.Is(err, scheduler.ErrCancelled):
 		return // client is gone
+	case errors.Is(err, scheduler.ErrOverloaded):
+		overload(w)
+		return
 	case errors.Is(err, scheduler.ErrQueueTimeout):
 		status, code = http.StatusServiceUnavailable, "queue_timeout"
 		msg = "request waited longer than max_wait; retry later or lower the load"

@@ -10,35 +10,31 @@ import (
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	"github.com/w512/gridcore/internal/gpu"
-	gpusim "github.com/w512/gridcore/internal/gpu/simulation"
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/runtime"
-	rtsim "github.com/w512/gridcore/internal/runtime/simulation"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	gpusim "github.com/redxzeta/VRAMancer/internal/gpu/simulation"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/runtime"
+	rtsim "github.com/redxzeta/VRAMancer/internal/runtime/simulation"
 )
 
 const preloadEmbed = "  embed: {runtime: sim, capabilities: [embedding], simulated_vram_mb: 600, simulated_load_time: 5ms, preload: true}\n"
 
 func TestPreloadRetriesAfterExternalMemoryIsFreed(t *testing.T) {
 	for _, models := range []string{pinned, preloadEmbed} {
-		for _, unified := range []bool{false, true} {
-			t.Run(fmt.Sprintf("pinned=%v/unified=%v", models == pinned, unified), func(t *testing.T) {
-				h := newHarnessWith(t, 16000, models, "", func(mon *gpusim.Monitor, _ *rtsim.Runtime) {
-					mon.SetUnified(unified)
-					mon.SetExternal(15000)
-				})
-				h.eventually(func(st State) bool { return st.GPU.ExternalMB == 15000 }, "GPU initially occupied")
-				if h.resident("embed") != nil {
-					t.Fatal("preload started without enough free memory")
-				}
-				h.gpu.SetExternal(0)
-				h.eventually(isReady("embed"), "preload recovers without a request")
-				if n := h.loadsOf("embed"); n != 1 {
-					t.Fatalf("preload started %d loads, want one", n)
-				}
+		t.Run(fmt.Sprintf("pinned=%v", models == pinned), func(t *testing.T) {
+			h := newHarnessWith(t, 16000, models, "", func(mon *gpusim.Monitor, _ *rtsim.Runtime) {
+				mon.SetExternal(15000)
 			})
-		}
+			h.eventually(func(st State) bool { return st.GPU.ExternalMB == 15000 }, "GPU initially occupied")
+			if h.resident("embed") != nil {
+				t.Fatal("preload started without enough free memory")
+			}
+			h.gpu.SetExternal(0)
+			h.eventually(isReady("embed"), "preload recovers without a request")
+			if n := h.loadsOf("embed"); n != 1 {
+				t.Fatalf("preload started %d loads, want one", n)
+			}
+		})
 	}
 }
 
@@ -56,12 +52,10 @@ func TestWaitingPreloadDoesNotBlockSmallerModels(t *testing.T) {
 	h.eventually(isReady("a"), "larger preload resumes when memory is freed")
 }
 
-func TestUnifiedPreloadSurvivesEvictionWait(t *testing.T) {
+func TestPreloadSurvivesEvictionWait(t *testing.T) {
 	models := "  a: {runtime: sim, capabilities: [chat], simulated_vram_mb: 4000, preload: true}\n" +
 		"  b: {runtime: sim, capabilities: [chat], simulated_vram_mb: 4000, preload: true}\n"
-	h := newHarnessWith(t, 7000, models, "  min_residency: 0s\n", func(mon *gpusim.Monitor, _ *rtsim.Runtime) {
-		mon.SetUnified(true)
-	})
+	h := newHarnessWith(t, 7000, models, "  min_residency: 0s\n")
 	h.eventually(isReady("b"), "second preload completes after evicting the first")
 	if h.resident("a") != nil || h.loadsOf("a") != 1 || h.loadsOf("b") != 1 {
 		t.Fatalf("preloads were lost or repeatedly reloaded:%s", h.dump())
@@ -75,7 +69,7 @@ func TestPreloadLoadFailureBacksOffUntilSuccess(t *testing.T) {
 	h.eventually(func(st State) bool { return len(h.events(EvLoadFail)) == 1 }, "first load fails")
 	h.rt.SetFailLoad(nil)
 	h.clock.Advance(preloadRetryDelay - time.Millisecond)
-	time.Sleep(30 * time.Millisecond)
+	h.s.State()
 	if h.resident("embed") != nil || h.loadsOf("embed") != 1 {
 		t.Fatal("preload retried before the backoff expired")
 	}
@@ -103,14 +97,12 @@ func TestPinnedRecoversAfterCrashWithoutRequest(t *testing.T) {
 }
 
 func TestPinnedRecoveryWaitsAfterEmergencyUnloadAndStopsAtShutdown(t *testing.T) {
-	h := newHarnessWith(t, 16000, pinned, "", func(mon *gpusim.Monitor, _ *rtsim.Runtime) {
-		mon.SetUnified(true)
-	})
+	h := newHarness(t, 16000, pinned)
 	h.eventually(isReady("embed"), "initial pinned preload")
 	h.rt.Instance("embed").ReportOOM(1)
 	h.eventually(notResident("embed"), "emergency OOM unload")
 	h.clock.Advance(preloadRetryDelay)
-	time.Sleep(30 * time.Millisecond)
+	h.s.State()
 	if h.resident("embed") != nil || h.loadsOf("embed") != 1 {
 		t.Fatal("pinned recovery bypassed the OOM hold")
 	}
@@ -141,7 +133,7 @@ func TestPreloadRetriesRespectCircuitBreakerAndEnable(t *testing.T) {
 			}
 			h.eventually(func(st State) bool { return len(st.Disabled) == 1 }, "circuit breaker disables the model")
 			h.clock.Advance(10 * time.Minute)
-			time.Sleep(30 * time.Millisecond)
+			h.s.State()
 			if h.loadsOf("embed") != 3 {
 				t.Fatal("automatic preload bypassed the circuit breaker")
 			}
@@ -166,7 +158,7 @@ func TestPreloadIsOneShotAfterReady(t *testing.T) {
 			}
 			h.eventually(notResident("embed"), "preloaded model stopped")
 			h.clock.Advance(time.Minute)
-			time.Sleep(30 * time.Millisecond)
+			h.s.State()
 			if h.resident("embed") != nil || h.loadsOf("embed") != 1 {
 				t.Fatal("ordinary preload was restored after its first successful load")
 			}
@@ -174,25 +166,8 @@ func TestPreloadIsOneShotAfterReady(t *testing.T) {
 	}
 }
 
-func TestPendingPreloadRespectsMemoryPressure(t *testing.T) {
-	h := newHarnessWith(t, 16000, pinned, "", func(mon *gpusim.Monitor, _ *rtsim.Runtime) {
-		mon.SetUnified(true)
-		mon.SetPressure(gpu.PressureWarn)
-	})
-	h.eventually(func(st State) bool { return st.GPU.Pressure == "warn" }, "startup memory pressure")
-	if h.loadsOf("embed") != 0 {
-		t.Fatal("preload ignored memory pressure")
-	}
-	h.gpu.SetPressure(gpu.PressureNormal)
-	changed := time.Now()
-	h.eventually(func(st State) bool { return st.GPU.SnapshotAt.After(changed) }, "lower pressure snapshot starts the calm interval")
-	h.clock.Advance(pressureCalm + time.Second)
-	h.eventually(isReady("embed"), "preload resumes once memory pressure calms")
-}
-
 func TestPendingPreloadYieldsToInteractiveWork(t *testing.T) {
 	h := newHarnessWith(t, 16000, chat+preloadEmbed, "", func(mon *gpusim.Monitor, _ *rtsim.Runtime) {
-		mon.SetUnified(true)
 		mon.SetExternal(15000)
 	})
 	h.eventually(func(st State) bool { return st.GPU.ExternalMB == 15000 }, "GPU initially occupied")
@@ -225,7 +200,7 @@ func TestPreloadWaitingAndPermanentFailureLogOnce(t *testing.T) {
 			}
 			mon := gpusim.New("Simulated GPU", 16000)
 			var logs bytes.Buffer
-			s, err := New(cfg, map[string]runtime.Runtime{"sim": rtsim.New("sim", mon)}, mon, nil, nil, Options{
+			s, err := New(cfg, map[string]runtime.Runtime{"sim": rtsim.New(mon)}, mon, nil, nil, Options{
 				Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 			})
 			if err != nil {

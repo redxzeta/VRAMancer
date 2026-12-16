@@ -1,4 +1,4 @@
-// Package metrics defines every Prometheus series GridCore exports.
+// Package metrics defines every Prometheus series VRAMancer exports.
 //
 // Metrics are part of the product, not an afterthought: the scheduler's
 // decisions are only trustworthy if they can be observed. Series names are
@@ -34,7 +34,6 @@ type Metrics struct {
 	GPUVRAMReserved   prometheus.Gauge
 	GPUVRAMTotalBytes prometheus.Gauge
 	GPUUtilization    prometheus.Gauge
-	MemoryPressure    prometheus.Gauge       // unified memory: 0 unknown, 1 normal, 2 warn, 4 critical
 	DeviceOOMs        *prometheus.CounterVec // model
 	TokensTotal       *prometheus.CounterVec // model, direction (prompt|generated)
 }
@@ -51,26 +50,25 @@ func New() *Metrics {
 
 	return &Metrics{
 		reg:               reg,
-		JobsTotal:         f.counterVec("gridcore_jobs_total", "Jobs finished, by class, kind and outcome.", "class", "kind", "outcome"),
-		JobsRunning:       f.gaugeVec("gridcore_jobs_running", "Jobs currently executing.", "class"),
-		JobsQueued:        f.gaugeVec("gridcore_jobs_queued", "Jobs waiting for a slot or a model.", "class"),
-		JobsCancelled:     f.counterVec("gridcore_jobs_cancelled_total", "Jobs cancelled by the client, by phase (queued|running).", "class", "phase"),
-		QueueSeconds:      f.histVec("gridcore_queue_seconds", "Time from enqueue to first dispatch.", queueBuckets, "class"),
-		ExecutionSeconds:  f.histVec("gridcore_execution_seconds", "Time from dispatch to completion.", execBuckets, "class", "model"),
-		ModelLoadSeconds:  f.histVec("gridcore_model_load_seconds", "Time from spawn to healthy.", loadBuckets, "model"),
-		ModelLoadsTotal:   f.counterVec("gridcore_model_loads_total", "Model load attempts by outcome (ok|error|timeout).", "model", "outcome"),
-		ModelEvictions:    f.counterVec("gridcore_model_evictions_total", "Models unloaded to make room, by reason.", "model", "reason"),
-		ModelThrash:       f.counterVec("gridcore_model_thrash_total", "Times a model was found reloading too often (the models in use do not fit together).", "model"),
-		VariantSelected:   f.counterVec("gridcore_variant_selected_total", "Family requests by the variant that served them.", "family", "variant", "class"),
-		ModelsResident:    f.gauge("gridcore_models_resident", "Models currently loaded."),
-		InstanceCrashes:   f.counterVec("gridcore_instance_crashes_total", "Runtime processes that exited unexpectedly.", "model"),
-		GPUVRAMUsedBytes:  f.gauge("gridcore_gpu_vram_used_bytes", "VRAM in use on the managed device (all processes)."),
-		GPUVRAMReserved:   f.gauge("gridcore_gpu_vram_reserved_bytes", "VRAM reserved by the scheduler for loads in progress."),
-		GPUVRAMTotalBytes: f.gauge("gridcore_gpu_vram_total_bytes", "VRAM budget (device total or configured limit)."),
-		GPUUtilization:    f.gauge("gridcore_gpu_utilization_percent", "GPU compute utilisation, 0-100."),
-		MemoryPressure:    f.gauge("gridcore_memory_pressure_level", "Host memory pressure acted on, unified memory only: 0 unknown, 1 normal, 2 warn, 4 critical."),
-		DeviceOOMs:        f.counterVec("gridcore_device_oom_total", "Out-of-memory errors reported by running instances (an overcommitted unified-memory device).", "model"),
-		TokensTotal:       f.counterVec("gridcore_tokens_total", "Tokens processed, by model and direction.", "model", "direction"),
+		JobsTotal:         f.counterVec("vramancer_jobs_total", "Jobs finished, by class, kind and outcome.", "class", "kind", "outcome"),
+		JobsRunning:       f.gaugeVec("vramancer_jobs_running", "Jobs currently executing.", "class"),
+		JobsQueued:        f.gaugeVec("vramancer_jobs_queued", "Jobs waiting for a slot or a model.", "class"),
+		JobsCancelled:     f.counterVec("vramancer_jobs_cancelled_total", "Jobs cancelled by the client, by phase (queued|running).", "class", "phase"),
+		QueueSeconds:      f.histVec("vramancer_queue_seconds", "Time from enqueue to first dispatch.", queueBuckets, "class"),
+		ExecutionSeconds:  f.histVec("vramancer_execution_seconds", "Time from dispatch to completion.", execBuckets, "class", "model"),
+		ModelLoadSeconds:  f.histVec("vramancer_model_load_seconds", "Time from spawn to healthy.", loadBuckets, "model"),
+		ModelLoadsTotal:   f.counterVec("vramancer_model_loads_total", "Model load attempts by outcome (ok|error|timeout|oom).", "model", "outcome"),
+		ModelEvictions:    f.counterVec("vramancer_model_evictions_total", "Models unloaded to make room, by reason.", "model", "reason"),
+		ModelThrash:       f.counterVec("vramancer_model_thrash_total", "Times a model was found reloading too often (the models in use do not fit together).", "model"),
+		VariantSelected:   f.counterVec("vramancer_variant_selected_total", "Family requests by the variant that served them.", "family", "variant", "class"),
+		ModelsResident:    f.gauge("vramancer_models_resident", "Models currently loaded."),
+		InstanceCrashes:   f.counterVec("vramancer_instance_crashes_total", "Runtime processes that exited unexpectedly.", "model"),
+		GPUVRAMUsedBytes:  f.gauge("vramancer_gpu_vram_used_bytes", "VRAM in use on the managed device (all processes)."),
+		GPUVRAMReserved:   f.gauge("vramancer_gpu_vram_reserved_bytes", "VRAM reserved by the scheduler for loads in progress."),
+		GPUVRAMTotalBytes: f.gauge("vramancer_gpu_vram_total_bytes", "Device budget after applying limits and headroom."),
+		GPUUtilization:    f.gauge("vramancer_gpu_utilization_percent", "GPU compute utilisation, 0-100 or -1 if unavailable."),
+		DeviceOOMs:        f.counterVec("vramancer_device_oom_total", "Out-of-memory errors reported by running instances.", "model"),
+		TokensTotal:       f.counterVec("vramancer_tokens_total", "Tokens processed, by model and direction.", "model", "direction"),
 	}
 }
 
@@ -78,9 +76,6 @@ func New() *Metrics {
 func (m *Metrics) Handler() http.Handler {
 	return promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{})
 }
-
-// Registry exposes the underlying registry (tests, extra collectors).
-func (m *Metrics) Registry() *prometheus.Registry { return m.reg }
 
 type promauto struct{ reg *prometheus.Registry }
 

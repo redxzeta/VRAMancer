@@ -1,40 +1,16 @@
 // Package procname finds the executable name of a process by PID, for
 // showing who else is using the GPU.
-//
-// On Linux the name comes from /proc/<pid>/comm, on macOS from ps. Lookups
-// on macOS spawn a process, so callers that poll keep the names in a Cache
-// and ask the OS only about PIDs they have not seen yet.
 package procname
 
 import (
-	"bytes"
-	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
 
-// psTimeout bounds one ps call; a name is not worth stalling a GPU poll for.
-const psTimeout = 2 * time.Second
-
-// Name returns the executable name of pid, or "" if it can't be determined.
-func Name(pid int) string {
-	if pid <= 0 {
-		return ""
-	}
-	switch runtime.GOOS {
-	case "linux":
-		return FromProc("/proc", pid)
-	case "darwin":
-		return fromPS(pid)
-	}
-	return ""
-}
+func Name(pid int) string { return FromProc("/proc", pid) }
 
 // FromProc reads <procRoot>/<pid>/comm (Linux layout). Exported so tests can use a fake tree.
 func FromProc(procRoot string, pid int) string {
@@ -46,28 +22,6 @@ func FromProc(procRoot string, pid int) string {
 		return ""
 	}
 	return strings.TrimRight(string(b), "\r\n")
-}
-
-// fromPS asks ps for the process's command name. On macOS that is the path
-// of the executable, without arguments.
-func fromPS(pid int) string {
-	ctx, cancel := context.WithTimeout(context.Background(), psTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return "" // no such process
-	}
-	return parsePS(out)
-}
-
-// parsePS turns `ps -o comm=` output into a base name.
-func parsePS(out []byte) string {
-	line, _, _ := bytes.Cut(out, []byte("\n"))
-	s := strings.TrimSpace(string(line))
-	if s == "" {
-		return ""
-	}
-	return filepath.Base(s)
 }
 
 // Cache remembers process names by PID. Safe for concurrent use.

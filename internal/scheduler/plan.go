@@ -7,11 +7,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	"github.com/w512/gridcore/internal/gpu"
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/residency"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/residency"
 )
 
 // schedule runs one planning pass over the queues. It is called after every
@@ -21,6 +20,30 @@ func (s *Scheduler) schedule() {
 		return
 	}
 	now := s.now()
+	// Give an overdue resident job a chance at the same slot before
+	// another interactive handoff. Keep the existing share cooldown.
+	if s.interactiveMode(now) && s.runningLowerSteps() == 0 && !now.Before(s.nextLowerAt) {
+		for _, js := range s.starvedJobs(now) {
+			ent, _ := s.res.Get(js.job.ModelID)
+			sameSlot := false
+			for _, other := range s.q.list(job.Interactive) {
+				if other.job.ModelID == js.job.ModelID {
+					sameSlot = true
+					break
+				}
+			}
+			if !sameSlot || ent == nil || ent.FreeSlots() == 0 {
+				continue
+			}
+			before := js.dispatched
+			s.planJobLimited(js, now, 1)
+			if js.dispatched > before {
+				s.guard = guardStep{job: js.job.ID, step: before, start: now, active: true}
+				s.event(EvPreempt, js.job.ID, "overdue resident step")
+				break
+			}
+		}
+	}
 
 	// Interactive jobs are always considered, each independently: one waiting
 	// for a load must not block another whose model is resident.
@@ -169,7 +192,7 @@ func (s *Scheduler) planJob(js *jobState, now time.Time) {
 // planJobLimited is planJob with a cap on steps dispatched in this pass
 // (0 = no cap).
 func (s *Scheduler) planJobLimited(js *jobState, now time.Time, maxSteps int) {
-	if js.failed || js.remaining() == 0 {
+	if js.failed || js.remaining() == 0 || s.expired(js) {
 		return
 	}
 	if js.job.ModelID == "" && !s.pickVariant(js, now) {
@@ -188,10 +211,25 @@ func (s *Scheduler) planJobLimited(js *jobState, now time.Time, maxSteps int) {
 			js.reason = "model loading"
 		case residency.Draining, residency.Stopping:
 			js.reason = "model unloading"
+		case residency.Quarantined:
+			s.fail(js, ErrInstanceFailed, "quarantined")
 		case residency.Ready:
+			if !s.fresh() || !s.reconciled || s.committedMB() > s.budgetMB() {
+				js.reason = "waiting for GPU reconciliation"
+				return
+			}
+			select {
+			case <-ent.Instance.Done():
+				s.fail(js, ErrInstanceFailed, "exited")
+				return
+			default:
+			}
 			n := 0
 			for js.remaining() > 0 && ent.FreeSlots() > 0 && (maxSteps == 0 || n < maxSteps) {
-				s.dispatch(js, ent, now)
+				if s.expired(js) {
+					return
+				}
+				s.dispatch(js, ent, s.now())
 				n++
 			}
 			if js.remaining() > 0 {
@@ -219,7 +257,7 @@ func (s *Scheduler) planJobLimited(js *jobState, now time.Time, maxSteps int) {
 	case "evicting":
 		js.reason = "evicting to make room"
 	case "load-queued":
-		js.reason = "waiting for another model to finish loading (unified memory loads one at a time)"
+		js.reason = "waiting for another model to finish loading"
 	default:
 		js.reason = "waiting for VRAM" + s.heldBy(js.job.Class, now)
 	}
@@ -249,44 +287,38 @@ func (s *Scheduler) heldBy(c job.Class, now time.Time) string {
 //	"ready"    already resident
 //	"loading"  a load was started (or is in progress)
 //	"evicting" victims were marked; the load starts once they are gone
-//	"load-queued" unified memory: another model is loading; this one is next
+//	"load-queued" another model is loading; this one is next
 //	"waiting"  nothing can be done right now
 //
 // or an error when the model can never fit. overdue marks a batch job past
 // batch_max_starvation (see residency.VictimsFor).
 func (s *Scheduler) ensureLoaded(sp *model.Spec, c job.Class, overdue bool, now time.Time) (string, error) {
+	if _, off := s.disabled[sp.ID]; off {
+		return "", ErrModelDisabled
+	}
 	if ent, ok := s.res.Get(sp.ID); ok {
+		if ent.State != residency.Ready && ent.State != residency.Loading {
+			return "waiting", nil
+		}
 		if ent.State == residency.Loading {
 			return "loading", nil
 		}
 		return "ready", nil
 	}
-	if !s.snapOK {
-		return "waiting", nil
+	decision, need, victims, err := s.planLoad(sp, c, overdue, now)
+	if err != nil {
+		return "", err
 	}
-	need := s.needMB(sp)
-	if need > s.maxLoadableMB(sp) {
-		return "", fmt.Errorf("%w: needs %d MB, at most %d MB can ever be free", ErrModelTooLarge, need, s.maxLoadableMB(sp))
-	}
-	if s.snap.MemoryKind == gpu.Unified && s.loadInFlight() {
-		return "load-queued", nil
-	}
-	avail := s.availableMB()
-	if need <= avail {
+	switch decision {
+	case admFree:
 		if err := s.startLoad(sp, need, c, now); err != nil {
 			return "", err
 		}
 		return "loading", nil
-	}
-	// Memory of instances already being evicted is on its way back; do not
-	// pick further victims while it would be enough.
-	if pending := s.pendingFreeMB(); need <= avail+pending {
-		return "evicting", nil
-	} else {
-		avail += pending
-	}
-	victims := s.res.VictimsFor(need-avail, c, overdue, now)
-	if victims == nil {
+	case admPending:
+		return "load-queued", nil
+	case admEvict: // apply this decision below
+	default:
 		return "waiting", nil
 	}
 	for _, v := range victims {
@@ -349,19 +381,12 @@ func (s *Scheduler) startLoad(sp *model.Spec, needMB int, c job.Class, now time.
 		ctx, cancel := context.WithTimeout(s.loadCtx, timeout)
 		defer cancel()
 		inst, err := rt.Load(ctx, sp, port)
-		if s.send(evLoaded{id: sp.ID, inst: inst, err: err}) {
-			// If shutdown closed stopped while send was enqueuing, the final
-			// drain may already have finished. Keep responsibility for cleanup.
-			select {
-			case <-s.stopped:
-			default:
-				return
-			}
+		if s.send(evLoaded{id: sp.ID, entry: ent, inst: inst, err: err}) {
+			return
 		}
 		if inst != nil {
-			if err := inst.Stop(context.Background()); err != nil {
-				s.log.Warn("late load stop", "model", sp.ID, "err", err)
-			}
+			stopLate(inst, reservation)
+			return
 		}
 		reservation.Release()
 	}()
@@ -456,17 +481,40 @@ func (s *Scheduler) reservedMB() int {
 	return n
 }
 
-// maxLoadableMB is the most sp could ever get: the budget minus every other
-// pinned model (resident or not) and external usage. On unified memory
-// external usage is other apps' and comes and goes with them (a browser
-// swings by hundreds of MB): it makes a request wait, not fail as "can
-// never fit".
-func (s *Scheduler) maxLoadableMB(sp *model.Spec) int {
-	mx := s.capacityMB(sp)
-	if s.snap.MemoryKind != gpu.Unified {
-		mx -= s.externalMB
+// planLoad is the same side-effect-free decision for family selection,
+// requests, preloads and admin loads. Only ensureLoaded changes residency.
+func (s *Scheduler) planLoad(sp *model.Spec, c job.Class, overdue bool, now time.Time) (admission, int, []*residency.Entry, error) {
+	if !s.fresh() || !s.reconciled || s.loadHold(c, now) != "" {
+		return admNone, 0, nil, nil
 	}
-	return max(0, mx)
+	need := s.needMB(sp)
+	capacity := s.capacityMB(sp)
+	if need <= 0 || need > capacity {
+		return admNone, 0, nil, ErrModelTooLarge
+	}
+	if s.res.Transitioning() {
+		return admPending, 0, nil, nil
+	}
+	if need > capacity-s.externalMB {
+		return admNone, 0, nil, nil
+	}
+	avail := s.availableMB()
+	if need <= avail {
+		return admFree, need, nil, nil
+	}
+	// Account for lingering memory immediately but defer additional evictions.
+	if s.externalMB > 0 && time.Now().Before(s.settleUntil) {
+		return admNone, 0, nil, nil
+	}
+	gap := need - avail - s.pendingFreeMB()
+	if gap <= 0 {
+		return admEvict, 0, nil, nil
+	}
+	victims := s.res.VictimsFor(gap, c, overdue, now)
+	if victims == nil {
+		return admNone, 0, nil, nil
+	}
+	return admEvict, 0, victims, nil
 }
 
 // capacityMB excludes transient external usage, so preload retries can
@@ -477,23 +525,32 @@ func (s *Scheduler) capacityMB(sp *model.Spec) int {
 		if id == sp.ID || !other.Pinned {
 			continue
 		}
-		mx -= s.needMB(other)
+		// Temporary cold margins are already included in committedMB.
+		mx -= s.floorMB(other)
 	}
 	return max(0, mx)
 }
 
-// needMB is the admission size for sp: the stored measurement when we have
-// one, otherwise the estimate padded with headroom.
+func (s *Scheduler) floorMB(sp *model.Spec) int {
+	p, _ := s.store.Get(s.profileKey(sp))
+	return max(sp.EstimateVRAMMB(), p.VRAMMB)
+}
+
+// Keep a separate cold-start margin until positive attribution.
 func (s *Scheduler) needMB(sp *model.Spec) int {
-	if p, ok := s.store.Get(s.profileKey(sp)); ok && p.VRAMMB > 0 {
-		return p.VRAMMB
+	return s.floorMB(sp) + s.cfg.GPU.HeadroomMB
+}
+
+func (s *Scheduler) expired(js *jobState) bool {
+	if js.job.Ctx.Err() != nil {
+		s.onCancel(evCancel{id: js.job.ID, owner: js.handle})
+		return true
 	}
-	est := sp.EstimateVRAMMB()
-	if est <= 0 {
-		s.log.Warn("no VRAM estimate for model; using headroom as placeholder", "model", sp.ID)
-		est = s.cfg.GPU.HeadroomMB
+	if js.inflight == 0 && js.job.MaxWait > 0 && s.now().Sub(js.lastProgress) >= js.job.MaxWait {
+		s.fail(js, ErrQueueTimeout, "timeout")
+		return true
 	}
-	return est + s.cfg.GPU.HeadroomMB
+	return false
 }
 
 func (s *Scheduler) updateGauges() {
@@ -526,12 +583,10 @@ func (s *Scheduler) buildState() State {
 		ExternalMB:  s.externalMB,
 		UtilPct:     s.snap.UtilPct,
 		SnapshotAt:  s.snap.At,
-		MemoryKind:  string(s.snap.MemoryKind),
+		Fresh:       s.fresh(),
+		Ownership:   s.ownership(),
 	}
-	if s.snap.MemoryKind == gpu.Unified {
-		st.GPU.Pressure = s.effectivePressure(now).String()
-		st.GPU.SwapUsedMB = s.snap.SwapUsedMB
-	}
+	st.Healthy = !s.shuttingDown && st.GPU.Fresh && s.reconciled && s.committedMB() <= s.budgetMB() && !now.Before(s.oomUntil) && st.GPU.Ownership != "quarantined"
 	st.GPU.Processes = s.gpuProcesses()
 	for _, e := range s.res.All() {
 		rm := ResidentModel{
@@ -550,7 +605,9 @@ func (s *Scheduler) buildState() State {
 		if e.Instance != nil {
 			rm.PID = e.Instance.PID()
 			rm.Addr = e.Instance.Addr()
-			rm.LoadSeconds = e.LoadedAt.Sub(e.LoadStarted).Seconds()
+			if !e.LoadedAt.IsZero() {
+				rm.LoadSeconds = e.LoadedAt.Sub(e.LoadStarted).Seconds()
+			}
 		}
 		st.Resident = append(st.Resident, rm)
 	}

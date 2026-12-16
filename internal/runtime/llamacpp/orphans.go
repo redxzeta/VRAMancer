@@ -1,186 +1,258 @@
 package llamacpp
 
 import (
-	"context"
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-// Registry records live child processes on disk so that a GridCore restart
-// (or crash) can reap instances left over from the previous run instead of
-// leaking GPU memory to zombie llama-servers.
+// LockState holds a nonblocking lock on the directory inode for the daemon lifetime.
+func LockState(path string) (*os.File, error) {
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return nil, err
+	}
+	dir, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	st, err := dir.Stat()
+	if err != nil || !st.IsDir() || st.Mode().Perm()&0022 != 0 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		dir.Close()
+		return nil, errors.New("state must be an owned directory without group or other write permission")
+	}
+	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		dir.Close()
+		return nil, fmt.Errorf("cannot lock state: %w", err)
+	}
+	return dir, nil
+}
+
 type Registry struct {
 	path string
 	mu   sync.Mutex
 	live map[int]RegistryEntry
 }
 
-// RegistryEntry is one recorded child.
 type RegistryEntry struct {
-	PID       int       `json:"pid"`
-	Model     string    `json:"model"`
-	Port      int       `json:"port"`
-	Binary    string    `json:"binary"`
-	StartedAt time.Time `json:"started_at"`
+	PID                   int
+	Model                 string
+	Port                  int
+	Binary                string
+	Boot, Start, ArgsHash string
+	ExeDev, ExeInode      uint64
 }
 
-// OpenRegistry loads path (missing = empty).
 func OpenRegistry(path string) (*Registry, error) {
 	r := &Registry{path: path, live: map[int]RegistryEntry{}}
 	raw, err := os.ReadFile(path)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
+	if errors.Is(err, os.ErrNotExist) {
 		return r, nil
-	case err != nil:
+	}
+	if err != nil {
 		return nil, err
 	}
 	var list []RegistryEntry
-	if err := json.Unmarshal(raw, &list); err != nil {
-		return nil, fmt.Errorf("instances registry %s: %w", path, err)
+	if err = json.Unmarshal(raw, &list); err != nil || list == nil {
+		return nil, errors.New("invalid child registry")
 	}
 	for _, e := range list {
+		if e.PID <= 1 || r.live[e.PID].PID != 0 {
+			return nil, errors.New("invalid child PID in registry")
+		}
 		r.live[e.PID] = e
 	}
 	return r, nil
 }
 
-// ReapOrphans kills every recorded process that is still alive and looks
-// like one of ours. It returns the entries it acted on and clears the
-// registry.
-//
-// PID reuse is guarded by inspecting the process command line when the OS
-// exposes it: a llama-server we started has our binary path and its port
-// in argv. /proc/<pid>/exe is deliberately not used: for a script (or a
-// wrapper) it points at the interpreter, which would make us skip and leak
-// the very process we are trying to reap.
-func (r *Registry) ReapOrphans() []RegistryEntry {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var reaped []RegistryEntry
-	for pid, e := range r.live {
-		if !alive(pid) {
-			continue
-		}
-		if argv := procArgv(pid); len(argv) > 0 && !looksLikeOurs(argv, e) {
-			continue // PID was reused by something else
-		}
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-		reaped = append(reaped, e)
+// start ticks distinguish reused PIDs within one boot. Require the same
+// effective owner and a process group led by this child.
+func identity(pid int) (boot, start string, err error) {
+	root := "/proc/" + strconv.Itoa(pid)
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", "", err
 	}
-	if len(reaped) > 0 {
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			any := false
-			for _, e := range reaped {
-				if alive(e.PID) {
-					any = true
+	st, err := os.Stat(root)
+	if err != nil {
+		return "", "", err
+	}
+	raw, err := os.ReadFile(root + "/stat")
+	if err != nil {
+		return "", "", err
+	}
+	fields := strings.Fields(string(raw[bytes.LastIndexByte(raw, ')')+1:]))
+	if len(fields) < 20 || fields[2] != strconv.Itoa(pid) || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		return "", "", errors.New("unverified process owner")
+	}
+	return strings.TrimSpace(string(b)), fields[19], nil
+}
+
+func argsHash(args []string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(args, "\x00"))))
+}
+
+// A process can exec another program without changing its start ticks.
+func executable(pid int) (dev, inode uint64, err error) {
+	st, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return 0, 0, err
+	}
+	id := st.Sys().(*syscall.Stat_t)
+	return uint64(id.Dev), id.Ino, nil
+}
+
+func (e RegistryEntry) matches() bool {
+	dev, inode, err := executable(e.PID)
+	if err != nil || dev != e.ExeDev || inode != e.ExeInode {
+		return false
+	}
+	boot, start, err := identity(e.PID)
+	if err != nil || boot == "" || boot != e.Boot || start != e.Start {
+		return false
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", e.PID))
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	argv := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+	// The native binary, or an interpreter followed by the exact script path.
+	for i, a := range argv {
+		if i > 1 {
+			break
+		}
+		if a == e.Binary && argsHash(argv[i+1:]) == e.ArgsHash {
+			for j := i + 1; j+1 < len(argv); j++ {
+				if argv[j] == "--port" && argv[j+1] == strconv.Itoa(e.Port) {
+					return true
 				}
 			}
-			if !any {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
 		}
-		for _, e := range reaped {
-			if alive(e.PID) {
-				_ = syscall.Kill(-e.PID, syscall.SIGKILL)
-				_ = syscall.Kill(e.PID, syscall.SIGKILL)
+	}
+	return false
+}
+
+// A pidfd pins the signal target across verification and escalation. Never
+// signal a process group or forget a record on ambiguous identity.
+func reap(e RegistryEntry) error {
+	fd, err := unix.PidfdOpen(e.PID, 0)
+	if errors.Is(err, unix.ESRCH) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for _, sig := range []unix.Signal{unix.SIGTERM, unix.SIGKILL} {
+		if !e.matches() {
+			return fmt.Errorf("cannot verify recorded child %d, manual reconciliation required", e.PID)
+		}
+		if err := unix.PidfdSendSignal(fd, sig, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+			return err
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			n, err := unix.Poll(poll, 100)
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if n > 0 && poll[0].Revents&unix.POLLIN != 0 {
+				return nil
 			}
 		}
 	}
-	r.live = map[int]RegistryEntry{}
-	_ = r.saveLocked()
-	return reaped
+	return errors.New("child exit unverified")
 }
 
-// Add records a child.
-func (r *Registry) Add(e RegistryEntry) {
+func (r *Registry) Reconcile() error {
+	for pid, e := range r.live {
+		if err := reap(e); err != nil {
+			return err
+		}
+		if err := r.Remove(pid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Registry) Add(e RegistryEntry, args []string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	var err error
+	e.Boot, e.Start, err = identity(e.PID)
+	if err != nil {
+		return err
+	}
+	e.ExeDev, e.ExeInode, err = executable(e.PID)
+	if err != nil {
+		return err
+	}
+	e.ArgsHash = argsHash(args)
 	r.live[e.PID] = e
-	_ = r.saveLocked()
+	return r.saveLocked()
 }
 
-// Remove forgets a child.
-func (r *Registry) Remove(pid int) {
+func (r *Registry) Remove(pid int) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.live, pid)
-	_ = r.saveLocked()
+	return r.saveLocked()
 }
 
 func (r *Registry) saveLocked() error {
-	if r.path == "" {
-		return nil
-	}
 	list := make([]RegistryEntry, 0, len(r.live))
 	for _, e := range r.live {
 		list = append(list, e)
 	}
-	raw, err := json.MarshalIndent(list, "", "  ")
+	f, err := os.CreateTemp(filepath.Dir(r.path), ".instances-*")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(r.path), 0o755); err != nil {
+	defer os.Remove(f.Name())
+	if err = errors.Join(json.NewEncoder(f).Encode(list), f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	tmp := r.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, r.path)
+	return os.Rename(f.Name(), r.path)
 }
 
-// looksLikeOurs reports whether argv is the llama-server we recorded: it
-// mentions the binary (by path or base name, for scripts run through an
-// interpreter) and listens on the recorded port.
-func looksLikeOurs(argv []string, e RegistryEntry) bool {
-	hasBinary, hasPort := false, false
-	base := filepath.Base(e.Binary)
-	port := strconv.Itoa(e.Port)
-	for i, a := range argv {
-		if a == e.Binary || filepath.Base(a) == base {
-			hasBinary = true
-		}
-		if (a == "--port" && i+1 < len(argv) && argv[i+1] == port) || a == "--port="+port {
-			hasPort = true
-		}
-	}
-	return hasBinary && hasPort
-}
-
-// procArgv returns pid's command line, or nil when the OS does not tell.
-// Linux has /proc/<pid>/cmdline; macOS has no /proc, so it falls back to
-// ps, whose output is argv joined by spaces. Splitting it again is lossy
-// for arguments with spaces, but looksLikeOurs only needs the binary's
-// base name and the port, which survive it.
-func procArgv(pid int) []string {
-	if cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil && len(cmdline) > 0 {
-		return strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-ww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
+// Verify Linux's listening socket inode belongs to the process we started.
+func ownsListener(pid, port int) bool {
+	root := "/proc/" + strconv.Itoa(pid)
+	raw, err := os.ReadFile(root + "/net/tcp")
 	if err != nil {
-		return nil
-	}
-	return strings.Fields(string(out))
-}
-
-func alive(pid int) bool {
-	if pid <= 0 {
 		return false
 	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	addr := fmt.Sprintf("0100007F:%04X", port)
+	for _, line := range strings.Split(string(raw), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 10 || f[1] != addr || f[3] != "0A" {
+			continue
+		}
+		entries, err := os.ReadDir(root + "/fd")
+		if err != nil {
+			return false
+		}
+		for _, ent := range entries {
+			link, _ := os.Readlink(root + "/fd/" + ent.Name())
+			if link == "socket:["+f[9]+"]" {
+				return true
+			}
+		}
+	}
+	return false
 }

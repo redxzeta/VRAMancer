@@ -14,13 +14,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	gpusim "github.com/w512/gridcore/internal/gpu/simulation"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/runtime"
+	gpusim "github.com/redxzeta/VRAMancer/internal/gpu/simulation"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/runtime"
 )
 
 var nextPID atomic.Int64
@@ -33,8 +34,7 @@ var healthClient = &http.Client{Timeout: 2 * time.Second}
 
 // Runtime implements runtime.Runtime.
 type Runtime struct {
-	name string
-	gpu  *gpusim.Monitor
+	gpu *gpusim.Monitor
 
 	// RequestDelay is how long each simulated request takes. Tests use small
 	// values; demos use realistic ones.
@@ -93,7 +93,7 @@ func (r *Runtime) failLoad() error {
 	return r.FailLoad
 }
 
-// Instances returns every instance ever loaded, oldest first. Tests use it
+// Instances returns recent instances, oldest first. Tests use it
 // to reach a running instance (e.g. to Kill it).
 func (r *Runtime) Instances() []*Instance {
 	r.mu.Lock()
@@ -121,11 +121,9 @@ func (r *Runtime) Instance(id string) *Instance {
 }
 
 // New creates a simulation runtime that reports VRAM into gpu.
-func New(name string, gpu *gpusim.Monitor) *Runtime {
-	return &Runtime{name: name, gpu: gpu, RequestDelay: 20 * time.Millisecond, LoadTimeout: 30 * time.Second}
+func New(gpu *gpusim.Monitor) *Runtime {
+	return &Runtime{gpu: gpu, RequestDelay: 20 * time.Millisecond, LoadTimeout: 30 * time.Second}
 }
-
-func (r *Runtime) Name() string { return r.name }
 
 // Load implements runtime.Runtime.
 func (r *Runtime) Load(ctx context.Context, spec *model.Spec, port int) (runtime.Instance, error) {
@@ -151,10 +149,10 @@ func (r *Runtime) Load(ctx context.Context, spec *model.Spec, port int) (runtime
 	}
 
 	inst := &Instance{
-		spec:      spec,
-		addr:      ln.Addr().String(),
-		pid:       int(nextPID.Add(1)),
-		started:   time.Now(),
+		spec: spec,
+		addr: ln.Addr().String(),
+		pid:  int(nextPID.Add(1)),
+
 		done:      make(chan struct{}),
 		delay:     r.RequestDelay,
 		stopDelay: r.StopDelay,
@@ -162,7 +160,7 @@ func (r *Runtime) Load(ctx context.Context, spec *model.Spec, port int) (runtime
 		gpu:       r.gpu,
 		rt:        r,
 	}
-	inst.srv = &http.Server{Handler: inst.handler()}
+	inst.srv = &http.Server{Handler: inst.handler(), ReadTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
 	go func() {
 		err := inst.srv.Serve(ln)
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -174,6 +172,14 @@ func (r *Runtime) Load(ctx context.Context, spec *model.Spec, port int) (runtime
 		r.gpu.Attach(inst.pid, spec.SimulatedVRAMMB)
 	}
 	r.mu.Lock()
+	r.instances = slices.DeleteFunc(r.instances, func(prev *Instance) bool {
+		select {
+		case <-prev.Done():
+			return true
+		default:
+			return false
+		}
+	})
 	r.instances = append(r.instances, inst)
 	r.mu.Unlock()
 	return inst, nil
@@ -181,10 +187,10 @@ func (r *Runtime) Load(ctx context.Context, spec *model.Spec, port int) (runtime
 
 // Instance implements runtime.Instance.
 type Instance struct {
-	spec      *model.Spec
-	addr      string
-	pid       int
-	started   time.Time
+	spec *model.Spec
+	addr string
+	pid  int
+
 	delay     time.Duration
 	stopDelay time.Duration
 	linger    time.Duration
@@ -203,10 +209,9 @@ type Instance struct {
 	err      error
 }
 
-func (i *Instance) Spec() *model.Spec     { return i.spec }
-func (i *Instance) Addr() string          { return i.addr }
-func (i *Instance) PID() int              { return i.pid }
-func (i *Instance) StartedAt() time.Time  { return i.started }
+func (i *Instance) Addr() string { return i.addr }
+func (i *Instance) PID() int     { return i.pid }
+
 func (i *Instance) Done() <-chan struct{} { return i.done }
 
 func (i *Instance) Err() error {
@@ -298,7 +303,7 @@ func (i *Instance) Kill() {
 func (i *Instance) OOMs() int { return int(i.ooms.Load()) }
 
 // ReportOOM makes the instance report n out-of-memory errors, as llama.cpp
-// on an overcommitted Metal device does while serving.
+// does on device memory exhaustion.
 func (i *Instance) ReportOOM(n int) { i.ooms.Add(int64(n)) }
 
 // PeakConcurrency reports the maximum number of simultaneous requests seen.

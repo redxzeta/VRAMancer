@@ -15,13 +15,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	gpusim "github.com/w512/gridcore/internal/gpu/simulation"
-	"github.com/w512/gridcore/internal/metrics"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/runtime"
-	rtsim "github.com/w512/gridcore/internal/runtime/simulation"
-	"github.com/w512/gridcore/internal/scheduler"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	gpusim "github.com/redxzeta/VRAMancer/internal/gpu/simulation"
+	"github.com/redxzeta/VRAMancer/internal/metrics"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/runtime"
+	rtsim "github.com/redxzeta/VRAMancer/internal/runtime/simulation"
+	"github.com/redxzeta/VRAMancer/internal/scheduler"
 )
 
 var portBase atomic.Int64
@@ -63,7 +63,7 @@ func newLiveWith(t *testing.T, extra string) *live {
 		t.Fatal(err)
 	}
 	gpu := gpusim.New("Simulated GPU", 16000)
-	rt := rtsim.New("sim", gpu)
+	rt := rtsim.New(gpu)
 	rt.RequestDelay = 5 * time.Millisecond
 	store, _ := model.OpenStore("")
 	sched, err := scheduler.New(cfg, map[string]runtime.Runtime{"sim": rt}, gpu, store, metrics.New(), scheduler.Options{
@@ -90,16 +90,19 @@ func newLiveWith(t *testing.T, extra string) *live {
 
 func (l *live) post(t *testing.T, path, body string, hdr map[string]string) *http.Response {
 	t.Helper()
+	resp, err := l.request(path, body, hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+func (l *live) request(path, body string, hdr map[string]string) (*http.Response, error) {
 	req, _ := http.NewRequest(http.MethodPost, l.ts.URL+path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range hdr {
 		req.Header.Set(k, v)
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resp
+	return http.DefaultClient.Do(req)
 }
 
 func readJSON(t *testing.T, resp *http.Response) map[string]any {
@@ -130,7 +133,7 @@ func TestHealthAndHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 || resp.Header.Get("Server") != "gridcore/test" {
+	if resp.StatusCode != 200 || resp.Header.Get("Server") != "vramancer/test" {
 		t.Errorf("status=%d server=%q", resp.StatusCode, resp.Header.Get("Server"))
 	}
 }
@@ -168,7 +171,7 @@ func TestMetricsEndpoint(t *testing.T) {
 }
 
 func TestNoSchedulerAnswers503(t *testing.T) {
-	cfg, _ := config.Parse([]byte("runtimes:\n  sim: {type: simulation}\nmodels:\n  chat: {runtime: sim, capabilities: [chat], simulated_vram_mb: 1}\n"))
+	cfg, _ := config.Parse([]byte("gpu: {device: simulation}\nruntimes:\n  sim: {type: simulation}\nmodels:\n  chat: {runtime: sim, capabilities: [chat], simulated_vram_mb: 1}\n"))
 	ts := httptest.NewServer(New(cfg, metrics.New(), nil, "test").Handler())
 	defer ts.Close()
 	resp, _ := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"chat"}`))
@@ -181,7 +184,7 @@ func TestNoSchedulerAnswers503(t *testing.T) {
 // from anywhere but the daemon, and a browser opened on the daemon's
 // address lands on it.
 func TestDashboard(t *testing.T) {
-	cfg, _ := config.Parse([]byte("runtimes:\n  sim: {type: simulation}\nmodels:\n  chat: {runtime: sim, capabilities: [chat], simulated_vram_mb: 1}\n"))
+	cfg, _ := config.Parse([]byte("gpu: {device: simulation}\nruntimes:\n  sim: {type: simulation}\nmodels:\n  chat: {runtime: sim, capabilities: [chat], simulated_vram_mb: 1}\n"))
 	ts := httptest.NewServer(New(cfg, metrics.New(), nil, "test").Handler())
 	defer ts.Close()
 
@@ -201,7 +204,7 @@ func TestDashboard(t *testing.T) {
 			t.Errorf("CSP %q lacks %q", csp, want)
 		}
 	}
-	if !strings.Contains(page, `fetch("/admin/state"`) || !strings.Contains(page, "<title>GridCore</title>") {
+	if !strings.Contains(page, `fetch("/admin/state"`) || !strings.Contains(page, "<title>VRAMancer</title>") {
 		t.Error("the page should poll /admin/state")
 	}
 	if !strings.Contains(page, "GPU processes") || !strings.Contains(page, "gpu.processes") {
@@ -488,17 +491,17 @@ func TestQueueTimeoutMapsTo503(t *testing.T) {
 	}
 }
 
-func TestUpstreamErrorPassthrough(t *testing.T) {
+func TestUpstreamErrorSanitized(t *testing.T) {
 	l := newLive(t)
 	l.rt.SetRequestStatus(500)
 	resp := l.post(t, "/v1/chat/completions", `{"model":"chat","messages":[]}`, nil)
-	if resp.StatusCode != 500 || errCode(t, resp) != "injected" {
-		t.Errorf("single-step upstream error not passed through: %d", resp.StatusCode)
+	if resp.StatusCode != 500 || errCode(t, resp) != "upstream_error" {
+		t.Errorf("single-step upstream error not sanitized: %d", resp.StatusCode)
 	}
 	// Chunked: the first failing chunk's response is returned.
 	resp = l.post(t, "/v1/embeddings", `{"model":"embed","input":["a","b","c","d","e"]}`, nil)
-	if resp.StatusCode != 500 || errCode(t, resp) != "injected" {
-		t.Errorf("chunked upstream error not passed through: %d", resp.StatusCode)
+	if resp.StatusCode != 500 || errCode(t, resp) != "upstream_error" {
+		t.Errorf("chunked upstream error not sanitized: %d", resp.StatusCode)
 	}
 	l.rt.SetRequestStatus(0)
 	resp = l.post(t, "/v1/chat/completions", `{"model":"chat","messages":[]}`, nil)
@@ -542,6 +545,18 @@ func TestAdminEndpoints(t *testing.T) {
 		t.Errorf("unload pinned: %d", resp.StatusCode)
 	}
 	resp.Body.Close()
+	// Admin requests do not queue behind a preload. Wait for reconciliation.
+	until := time.Now().Add(2 * time.Second)
+	for {
+		st := l.sched.State()
+		if st.Healthy && len(st.Resident) == 1 && st.Resident[0].Measured {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal(st)
+		}
+		time.Sleep(time.Millisecond)
+	}
 	// load chat -> 200, appears resident
 	resp = l.post(t, "/admin/models/chat/load", "", nil)
 	if resp.StatusCode != 200 {
@@ -603,13 +618,18 @@ func TestConcurrentMixedLoad(t *testing.T) {
 	for i := 0; i < n; i++ {
 		go func(i int) {
 			var resp *http.Response
+			var err error
 			switch i % 3 {
 			case 0:
-				resp = l.post(t, "/v1/chat/completions", `{"model":"chat","messages":[]}`, nil)
+				resp, err = l.request("/v1/chat/completions", `{"model":"chat","messages":[]}`, nil)
 			case 1:
-				resp = l.post(t, "/v1/embeddings", `{"model":"embed","input":["a","b","c","d","e","f"]}`, map[string]string{HeaderClass: "background"})
+				resp, err = l.request("/v1/embeddings", `{"model":"embed","input":["a","b","c","d","e","f"]}`, map[string]string{HeaderClass: "background"})
 			default:
-				resp = l.post(t, "/v1/chat/completions", `{"model":"chat@batch","stream":true,"messages":[]}`, nil)
+				resp, err = l.request("/v1/chat/completions", `{"model":"chat@batch","stream":true,"messages":[]}`, nil)
+			}
+			if err != nil {
+				errs <- err
+				return
 			}
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
@@ -722,4 +742,13 @@ func TestFamilyRequest(t *testing.T) {
 	if !found {
 		t.Error("/v1/models should list the family with its variants")
 	}
+}
+
+// A single test listener exercises both route sets. Production binds each
+// mux separately and wraps inference in bearer authentication.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/v1/", s.inferenceMux)
+	mux.Handle("/", s.admin)
+	return s.wrap(mux)
 }

@@ -10,11 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/w512/gridcore/internal/gpu"
+	"github.com/redxzeta/VRAMancer/internal/gpu"
 )
 
-// Monitor simulates a single GPU: dedicated memory by default, unified
-// after SetUnified.
 type Monitor struct {
 	name    string
 	totalMB int
@@ -23,12 +21,6 @@ type Monitor struct {
 	procs     map[int]int // pid -> MB
 	lingering map[int]int // pid -> MB still counted in memory.used after the process left the list
 	external  int         // MB used by "someone else" (desktop, other apps)
-	util      int
-
-	// Unified memory: the device then reports host memory pressure and swap.
-	unified  bool
-	pressure gpu.Pressure
-	swapMB   int
 }
 
 // New creates a simulated GPU with the given capacity.
@@ -70,40 +62,11 @@ func (m *Monitor) Release(pid int) {
 	delete(m.lingering, pid)
 }
 
-// SetExternal sets memory consumed by processes GridCore does not manage.
+// SetExternal sets memory consumed by processes VRAMancer does not manage.
 func (m *Monitor) SetExternal(mb int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.external = mb
-}
-
-// SetUnified makes the device report unified memory, with host memory
-// pressure (normal unless SetPressure says otherwise) and swap.
-func (m *Monitor) SetUnified(on bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.unified = on
-}
-
-// SetPressure sets the host memory pressure a unified device reports.
-func (m *Monitor) SetPressure(p gpu.Pressure) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.pressure = p
-}
-
-// SetSwap sets the host swap in use a unified device reports.
-func (m *Monitor) SetSwap(mb int) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.swapMB = mb
-}
-
-// SetUtil sets the reported utilisation percentage.
-func (m *Monitor) SetUtil(pct int) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.util = pct
 }
 
 // Snapshot implements gpu.Monitor.
@@ -111,20 +74,11 @@ func (m *Monitor) Snapshot(_ context.Context) (gpu.Snapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := gpu.Snapshot{
-		Name:       m.name,
-		MemoryKind: gpu.Dedicated,
-		TotalMB:    m.totalMB,
-		UsedMB:     m.external,
-		UtilPct:    m.util,
-		At:         time.Now(),
-	}
-	if m.unified {
-		s.MemoryKind = gpu.Unified
-		s.Pressure = m.pressure
-		if s.Pressure == gpu.PressureUnknown {
-			s.Pressure = gpu.PressureNormal
-		}
-		s.SwapUsedMB = m.swapMB
+		Name:    m.name,
+		TotalMB: m.totalMB,
+		UsedMB:  m.external,
+		UtilPct: -1,
+		At:      time.Now(),
 	}
 	for pid, mb := range m.procs {
 		s.UsedMB += mb

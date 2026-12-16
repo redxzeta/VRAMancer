@@ -1,5 +1,5 @@
 // Package portalloc reserves loopback TCP ports for model instances.
-// File locks coordinate GridCore processes before their servers bind TCP.
+// File locks coordinate VRAMancer processes before their servers bind TCP.
 package portalloc
 
 import (
@@ -22,12 +22,12 @@ type Allocator struct {
 }
 
 // New creates an allocator. The lock directory is independent of state-dir
-// and TMPDIR so a daemon and bench running as the same user coordinate.
+// and TMPDIR so processes running as the same user coordinate.
 func New() *Allocator {
 	return &Allocator{
 		next:  map[[2]int]int{},
 		inUse: map[int]*Reservation{},
-		dir:   filepath.Join("/tmp", "gridcore-ports-"+strconv.Itoa(os.Getuid())),
+		dir:   filepath.Join("/tmp", "vramancer-ports-"+strconv.Itoa(os.Getuid())),
 	}
 }
 
@@ -48,7 +48,7 @@ func (r *Reservation) Release() {
 }
 
 // Reserve selects a port within rng, skipping local reservations, other
-// GridCore processes' locks, and TCP listeners belonging to any process.
+// VRAMancer processes' locks, and TCP listeners belonging to any process.
 func (a *Allocator) Reserve(rng [2]int) (*Reservation, error) {
 	lo, hi := rng[0], rng[1]
 	if lo < 1 || hi > 65535 || lo > hi {
@@ -56,6 +56,10 @@ func (a *Allocator) Reserve(rng [2]int) (*Reservation, error) {
 	}
 	if err := os.MkdirAll(a.dir, 0o700); err != nil {
 		return nil, fmt.Errorf("port reservations: %w", err)
+	}
+	st, err := os.Lstat(a.dir)
+	if err != nil || !st.IsDir() || st.Mode().Perm()&0022 != 0 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return nil, errors.New("unsafe port lock directory")
 	}
 	next, ok := a.next[rng]
 	if !ok {
@@ -71,7 +75,7 @@ func (a *Allocator) Reserve(rng [2]int) (*Reservation, error) {
 		if a.inUse[port] != nil {
 			continue
 		}
-		f, err := os.OpenFile(filepath.Join(a.dir, strconv.Itoa(port)+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+		f, err := os.OpenFile(filepath.Join(a.dir, strconv.Itoa(port)+".lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 		if err != nil {
 			return nil, fmt.Errorf("reserve port %d: %w", port, err)
 		}

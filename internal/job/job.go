@@ -10,9 +10,8 @@ import (
 	"time"
 )
 
-// Class is the latency/priority class of a job. Classes are strictly ordered:
-// all runnable interactive work is considered before any background work,
-// and background before batch. There is no cross-class aging in v0.1.
+// Class determines scheduling priority. Overdue lower classes can
+// make bounded progress between interactive steps.
 type Class string
 
 const (
@@ -33,11 +32,6 @@ func ParseClass(s string) (Class, error) {
 	return "", fmt.Errorf("unknown class %q (want one of interactive, background, batch)", s)
 }
 
-// Preemptible reports whether the scheduler may defer further steps of a job
-// of this class once higher-priority work arrives. Interactive work is never
-// preempted; background and batch yield between steps.
-func (c Class) Preemptible() bool { return c != Interactive }
-
 // Kind is what the job asks the runtime to do. It is derived from the API
 // endpoint and used for capability matching against models.
 type Kind string
@@ -52,8 +46,8 @@ const (
 type State string
 
 const (
-	Queued    State = "queued"
-	Loading   State = "loading" // waiting for the model to become resident
+	Queued State = "queued"
+
 	Running   State = "running"
 	Done      State = "done"
 	Failed    State = "failed"
@@ -70,7 +64,7 @@ type Job struct {
 	Class    Class
 	Kind     Kind
 	ModelID  string        // resolved model id (aliases already applied)
-	MaxWait  time.Duration // 0 = unbounded
+	MaxWait  time.Duration // 0 selects the scheduler default
 	Enqueued time.Time
 
 	// Family requests name a model family instead of a model. Variants are
@@ -80,9 +74,8 @@ type Job struct {
 	Variants []string
 
 	// Steps is the number of schedulable units (1 for chat/completion,
-	// ceil(len(input)/chunk) for embeddings). Completed counts finished steps.
-	Steps     int
-	Completed int
+	// ceil(len(input)/chunk) for embeddings).
+	Steps int
 
 	// Ctx is cancelled when the client disconnects. The scheduler must drop
 	// queued jobs and cancel upstream requests when it fires.
@@ -125,30 +118,4 @@ func (j *Job) Target() string {
 	default:
 		return j.Family + ":" + j.ModelID
 	}
-}
-
-// Deadline returns the wall-clock moment after which a still-queued job must
-// be rejected, and ok=false if the job has no max_wait.
-func (j *Job) Deadline() (t time.Time, ok bool) {
-	if j.MaxWait <= 0 {
-		return time.Time{}, false
-	}
-	return j.Enqueued.Add(j.MaxWait), true
-}
-
-// Remaining reports how many steps are still to be dispatched.
-func (j *Job) Remaining() int {
-	if j.Completed >= j.Steps {
-		return 0
-	}
-	return j.Steps - j.Completed
-}
-
-// Terminal reports whether the job has reached a final state.
-func (j *Job) Terminal() bool {
-	switch j.State {
-	case Done, Failed, Cancelled, TimedOut:
-		return true
-	}
-	return false
 }

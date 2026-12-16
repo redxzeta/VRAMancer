@@ -9,14 +9,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/scheduler"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/scheduler"
 )
 
 func parseCfg(t *testing.T) *config.Config {
 	t.Helper()
 	cfg, err := config.Parse([]byte(`
+gpu: {device: simulation}
 runtimes:
   sim: {type: simulation}
 models:
@@ -52,8 +53,8 @@ func TestParseClassPrecedence(t *testing.T) {
 	}{
 		{"default", `{"model":"chat"}`, nil, job.Interactive},
 		{"suffix", `{"model":"chat@batch"}`, nil, job.Batch},
-		{"body beats suffix", `{"model":"chat@batch","gridcore":{"class":"background"}}`, nil, job.Background},
-		{"header beats body", `{"model":"chat","gridcore":{"class":"background"}}`, map[string]string{HeaderClass: "batch"}, job.Batch},
+		{"body beats suffix", `{"model":"chat@batch","vramancer":{"class":"background"}}`, nil, job.Background},
+		{"header beats body", `{"model":"chat","vramancer":{"class":"background"}}`, map[string]string{HeaderClass: "batch"}, job.Batch},
 		{"header case-insensitive", `{"model":"chat"}`, map[string]string{HeaderClass: " Background "}, job.Background},
 	}
 	for _, c := range cases {
@@ -69,9 +70,9 @@ func TestParseClassPrecedence(t *testing.T) {
 	}
 }
 
-func TestParseStripsGridCoreAndResolvesAlias(t *testing.T) {
+func TestParseStripsVRAMancerAndResolvesAlias(t *testing.T) {
 	cfg := parseCfg(t)
-	req, aerr := parse(t, cfg, job.Chat, `{"model":"gpt-4o@background","gridcore":{"class":"batch","max_wait_ms":250},"messages":[]}`, nil)
+	req, aerr := parse(t, cfg, job.Chat, `{"model":"gpt-4o@background","vramancer":{"class":"batch","max_wait_ms":250},"messages":[]}`, nil)
 	if aerr != nil {
 		t.Fatal(aerr.msg)
 	}
@@ -82,8 +83,8 @@ func TestParseStripsGridCoreAndResolvesAlias(t *testing.T) {
 	if err := json.Unmarshal(req.marshalBody(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if _, has := out["gridcore"]; has {
-		t.Error("gridcore field must be stripped before proxying")
+	if _, has := out["vramancer"]; has {
+		t.Error("vramancer field must be stripped before proxying")
 	}
 	if out["model"] != "chat" {
 		t.Errorf("model must be rewritten to the resolved id, got %v", out["model"])
@@ -95,7 +96,7 @@ func TestParseStripsGridCoreAndResolvesAlias(t *testing.T) {
 
 func TestParseMaxWaitHeaderBeatsBody(t *testing.T) {
 	cfg := parseCfg(t)
-	req, aerr := parse(t, cfg, job.Chat, `{"model":"chat","gridcore":{"max_wait_ms":250}}`, map[string]string{HeaderMaxWait: "1000"})
+	req, aerr := parse(t, cfg, job.Chat, `{"model":"chat","vramancer":{"max_wait_ms":250}}`, map[string]string{HeaderMaxWait: "1000"})
 	if aerr != nil {
 		t.Fatal(aerr.msg)
 	}
@@ -114,13 +115,16 @@ func TestParseErrors(t *testing.T) {
 		status int
 		code   string
 	}{
+		{"duplicate key", job.Chat, `{"model":"chat","model":"embed"}`, nil, 400, "invalid_json"},
+		{"trailing data", job.Chat, `{"model":"chat"} {}`, nil, 400, "invalid_json"},
+		{"invalid stream", job.Chat, `{"model":"chat","stream":"yes"}`, nil, 400, "invalid_stream"},
 		{"not json", job.Chat, `nope`, nil, 400, "invalid_json"},
 		{"no model", job.Chat, `{"messages":[]}`, nil, 400, "model_required"},
 		{"model not string", job.Chat, `{"model":5}`, nil, 400, "invalid_model"},
 		{"unknown model", job.Chat, `{"model":"llama"}`, nil, 404, "model_not_found"},
 		{"bad class suffix", job.Chat, `{"model":"chat@urgent"}`, nil, 400, "invalid_class"},
 		{"bad class header", job.Chat, `{"model":"chat"}`, map[string]string{HeaderClass: "now"}, 400, "invalid_class"},
-		{"bad gridcore", job.Chat, `{"model":"chat","gridcore":"x"}`, nil, 400, "invalid_gridcore"},
+		{"bad vramancer", job.Chat, `{"model":"chat","vramancer":"x"}`, nil, 400, "invalid_vramancer"},
 		{"bad max wait", job.Chat, `{"model":"chat"}`, map[string]string{HeaderMaxWait: "-1"}, 400, "invalid_max_wait"},
 		{"embeddings on chat model", job.Embedding, `{"model":"chat","input":"x"}`, nil, 400, "model_capability"},
 		{"chat on embed model", job.Chat, `{"model":"embed"}`, nil, 400, "model_capability"},
@@ -274,6 +278,7 @@ func TestSSETailFindsFinalChunkAcrossReads(t *testing.T) {
 func familyCfg(t *testing.T) *config.Config {
 	t.Helper()
 	cfg, err := config.Parse([]byte(`
+gpu: {device: simulation}
 runtimes:
   sim: {type: simulation}
 models:
@@ -299,11 +304,11 @@ func TestParseFamily(t *testing.T) {
 		want string
 	}{
 		{"alias, any quality", `{"model":"default-chat","messages":[]}`, nil, "big,mid,small"},
-		{"body quality", `{"model":"gemma","gridcore":{"quality":"balanced"}}`, nil, "big,mid"},
-		{"header beats body", `{"model":"gemma","gridcore":{"quality":"balanced"}}`, map[string]string{HeaderQuality: "Preferred"}, "big"},
+		{"body quality", `{"model":"gemma","vramancer":{"quality":"balanced"}}`, nil, "big,mid"},
+		{"header beats body", `{"model":"gemma","vramancer":{"quality":"balanced"}}`, map[string]string{HeaderQuality: "Preferred"}, "big"},
 		{"suffix class still works", `{"model":"gemma@batch"}`, nil, "big,mid,small"},
 		{"image needs vision", `{"model":"gemma",` + image + `}`, nil, "big,small"},
-		{"image at balanced", `{"model":"gemma","gridcore":{"quality":"balanced"},` + image + `}`, nil, "big"},
+		{"image at balanced", `{"model":"gemma","vramancer":{"quality":"balanced"},` + image + `}`, nil, "big"},
 		{"audio needs audio", `{"model":"gemma","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]}]}`, nil, "mid"},
 		{"string content is not an image", `{"model":"gemma","messages":[{"role":"user","content":"image_url"}]}`, nil, "big,mid,small"},
 	}
@@ -332,7 +337,7 @@ func TestParseFamily(t *testing.T) {
 		hdr  map[string]string
 		code string
 	}{
-		"bad quality":            {`{"model":"gemma","gridcore":{"quality":"best"}}`, nil, "invalid_quality"},
+		"bad quality":            {`{"model":"gemma","vramancer":{"quality":"best"}}`, nil, "invalid_quality"},
 		"bad quality header":     {`{"model":"gemma"}`, map[string]string{HeaderQuality: "top"}, "invalid_quality"},
 		"image and audio":        {`{"model":"gemma","messages":[{"role":"user","content":[{"type":"input_audio"},{"type":"image_url"}]}]}`, nil, "model_capability"},
 		"embeddings on a family": {`{"model":"gemma","input":"x"}`, nil, "model_capability"},

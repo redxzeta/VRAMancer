@@ -3,7 +3,6 @@ package procname
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 )
 
@@ -42,32 +41,13 @@ func TestFromProcUnreadable(t *testing.T) {
 	}
 }
 
-func TestParsePS(t *testing.T) {
-	for in, want := range map[string]string{
-		"/opt/llama.cpp/build/bin/llama-server\n":                 "llama-server",
-		"/Applications/Steam.app/Contents/MacOS/steam_osx  \n":    "steam_osx",
-		"/System/Library/WindowServer\n":                          "WindowServer",
-		"/Applications/Foo.app/Contents/MacOS/Foo Helper (GPU)\n": "Foo Helper (GPU)",
-		"launchd\n": "launchd",
-		"":          "",
-		"\n":        "",
-	} {
-		if got := parsePS([]byte(in)); got != want {
-			t.Errorf("parsePS(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestNameSelf(t *testing.T) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		t.Skip("no process name lookup on " + runtime.GOOS)
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := filepath.Base(exe)
-	if runtime.GOOS == "linux" && len(want) > 15 {
+	if len(want) > 15 {
 		want = want[:15] // the kernel truncates comm
 	}
 	if got := Name(os.Getpid()); got != want {

@@ -1,201 +1,22 @@
-# GridCore example configuration for a 16 GB NVIDIA card.
-# Copy to ~/.config/gridcore/config.yaml and adjust the model paths.
-#
-# The model set below is a good fit for 16 GB: a 12B
-# generalist with vision as the interactive default, a small fast model for
-# ambient/background tasks, and a pinned embedder. All three stay resident
-# together (about 13 GB). Files are the official QAT quants from Hugging Face:
-#   google/gemma-4-12B-it-qat-q4_0-gguf   gemma-4-12b-it-qat-q4_0.gguf + mmproj-gemma-4-12b-it-qat-q4_0.gguf
-#   unsloth/gemma-4-E4B-it-qat-GGUF       gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf + mmproj-F16.gguf
-#   nomic-ai/nomic-embed-text-v1.5-GGUF   nomic-embed-text-v1.5.f16.gguf
-
+# Replace both paths with existing files. Set VRAMANCER_API_KEY at serve time.
 server:
   listen: 127.0.0.1:8080
-  # Extra HTTP Host names/IPs, without ports, for a reverse proxy or LAN.
-  # Loopback and the concrete listen host are always allowed; no wildcards.
-  allowed_hosts: []
-
+  admin_listen: 127.0.0.1:8081
 gpu:
-  # auto | nvidia:<index> | amdgpu:<index> | apple | simulation
-  # (Apple Silicon: examples/apple-24gb.yaml). amdgpu:N is the N-th AMD GPU
-  # in PCI address order, as rocm-smi lists them (an integrated Radeon
-  # counts); `gridcore check` prints which one it picked.
   device: nvidia:0
-  # Artificial VRAM cap in MB. Useful to leave room for other apps or to
-  # create memory pressure for testing. null = use device total.
-  vram_limit_mb: null
-  # Safety margin. Estimates are GGUF-based and driver overhead is tracked
-  # separately, so 256-512 MB is plenty.
-  headroom_mb: 512
-  poll_interval: 500ms
-
+  headroom_mb: 1536
+  poll_interval: 1s
 runtimes:
   llamacpp:
-    # scripts/install-llamacpp.sh installs a prebuilt CUDA release here.
-    binary: /opt/llama.cpp/current/llama-server
-    # Ranges may overlap: ports are reserved across runtimes and bench.
-    port_range: [41000, 41999]
-    load_timeout: 180s
+    binary: /opt/llama.cpp/llama-server
+    port_range: [41000, 41015]
+    load_timeout: 2m
     default_args: ["--flash-attn", "on"]
-
 models:
-  # Interactive default. Dense 12B, text + vision, ~8.5 GB, ~35 tok/s on a 4060 Ti.
-  gemma4-12b:
+  chat:
     runtime: llamacpp
-    path: ~/models/gemma-4-12b-it-qat-q4_0.gguf
-    mmproj: ~/models/mmproj-gemma-4-12b-it-qat-q4_0.gguf
-    capabilities: [chat, vision]
-    # ctx is the total context pool shared by all slots (llama-server
-    # --ctx-size); parallel is the number of slots (--parallel).
-    ctx: 16384
-    parallel: 2
-    # Modern instruct models (Gemma 4, Qwen3, Ornith) think by default; with a
-    # small max_tokens the whole answer ends up in reasoning_content and
-    # content is empty. Turn thinking off here; clients that want it can
-    # re-enable it per request.
-    args: ["--reasoning-budget", "0", "--temp", "1.0", "--top-p", "0.95", "--top-k", "64"]
-    aliases: [gpt-4o, default-chat]
-
-  # Ambient / background tasks: screenshots, classification, quick answers.
-  # Text + vision + audio, ~4.2 GB, ~80 tok/s.
-  gemma4-e4b:
-    runtime: llamacpp
-    path: ~/models/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf
-    mmproj: ~/models/mmproj-gemma-4-E4B-F16.gguf
-    # audio: "input_audio" parts (wav/mp3) through the same mmproj.
-    capabilities: [chat, vision, audio]
+    path: /srv/models/chat.gguf
+    capabilities: [chat, completion]
     ctx: 8192
     parallel: 2
-    args: ["--reasoning-budget", "0", "--temp", "1.0", "--top-p", "0.95", "--top-k", "64"]
-    aliases: [ambient]
-
-  # Embeddings. Pinned: preloaded at start and never evicted.
-  nomic-embed:
-    runtime: llamacpp
-    path: ~/models/nomic-embed-text-v1.5.f16.gguf
-    capabilities: [embedding]
-    ctx: 2048
-    parallel: 4
-    pinned: true
-
-  # A larger text-only model to see eviction at work: it does not fit next
-  # to gemma4-12b, so an interactive request for it evicts the idle one.
-  # qwen3-14b:
-  #   runtime: llamacpp
-  #   path: ~/models/Qwen3-14B-Q4_K_M.gguf        # Qwen/Qwen3-14B-GGUF
-  #   capabilities: [chat]
-  #   ctx: 8192
-  #   parallel: 2
-  #   args: ["--reasoning-budget", "0"]
-
-  # A 27B on a 16 GB card. At IQ4_XS (13.3 GB) it fits on the GPU entirely:
-  # 13.7 GB VRAM, ~18 tok/s, wikitext PPL +0.9% vs Q4_K_M. Only the pinned
-  # embedder fits next to it, so every other request evicts it and back.
-  #   unsloth/Qwen3.8-27B-GGUF   Qwen3.8-27B-UD-IQ4_XS.gguf (+ mmproj-F16.gguf for vision, +1.2 GB VRAM)
-  # qwen38-27b-iq4xs:
-  #   runtime: llamacpp
-  #   path: ~/models/Qwen3.8-27B-UD-IQ4_XS.gguf
-  #   capabilities: [chat]
-  #   ctx: 8192
-  #   parallel: 1
-  #   args: ["--reasoning-format", "deepseek", "--reasoning-budget", "0", "--temp", "1.0", "--top-p", "0.95", "--top-k", "20"]
-  #   aliases: [qwen38]
-
-  # The same model at Q4_K_M (16.5 GB) is bigger than the card. With
-  # --n-gpu-layers 64 (overrides the runtime default 999) llama.cpp keeps the
-  # output layer and the top blocks on the GPU and leaves the two lowest
-  # blocks on the CPU: 15.3 GB VRAM, ~14 tok/s. The estimate understands
-  # -ngl, --cpu-moe, --n-cpu-moe and -ot ...=CPU, so no bench is needed
-  # for admission. IQ3_XXS (10.2 GB) fits next to a 4 GB model but leaks
-  # stray </think> tokens; not recommended.
-  # qwen38-27b:
-  #   runtime: llamacpp
-  #   path: ~/models/Qwen3.8-27B-UD-Q4_K_M.gguf
-  #   capabilities: [chat]
-  #   ctx: 8192
-  #   parallel: 1
-  #   args: ["--n-gpu-layers", "64", "--reasoning-format", "deepseek", "--reasoning-budget", "0", "--temp", "1.0", "--top-p", "0.95", "--top-k", "20"]
-
-  # A mixture-of-experts model bigger than the card, the cheap way: 35B total,
-  # ~3B active per token. --cpu-moe keeps all routed experts (~18.6 GB) in
-  # host RAM and puts only attention, shared experts and the output layer on
-  # the GPU: 2.3 GB VRAM, 46 tok/s generation (same as the dense 9B that is
-  # fully on the GPU), so it lives next to the 12B instead of evicting it.
-  # The price is prompt processing on the CPU: ~330 tok/s, ~520 with -ub 1024
-  # (+100 MB VRAM). Needs the RAM: 20 GB of experts plus page cache.
-  #   ornith-ai/Ornith-1.5-35B-A3B-GGUF   Ornith-1.5-35B-Q4_K_M.gguf (+ mmproj-Ornith-1.5-35B-BF16.gguf)
-  # ornith-35b:
-  #   runtime: llamacpp
-  #   path: ~/models/Ornith-1.5-35B-Q4_K_M.gguf
-  #   capabilities: [chat]
-  #   ctx: 16384
-  #   parallel: 2
-  #   args: ["--cpu-moe", "-ub", "1024", "--reasoning-format", "deepseek", "--reasoning-budget", "0", "--temp", "0.6", "--top-p", "0.95", "--top-k", "20"]
-
-# A family is one name for several variants of the same model (sizes or
-# quants with one prompt format). Requests for it are served by:
-#   interactive          the best variant it can have, evicting cold or idle
-#                        models as for a plain model; a lesser one only when
-#                        the better ones cannot be made resident at all
-#   background, batch    the best variant that runs without evicting
-#                        anything, preferring not to share the model the user
-#                        is chatting with; evicting only when nothing fits
-# "gridcore": {"quality": "balanced"} (or X-GridCore-Quality) excludes the
-# tiers below it; a request with an image (audio) only goes to variants
-# with the vision (audio) capability.
-# The response's X-GridCore-Model names the variant. Embedding models cannot
-# be in a family: vectors from different models are not comparable.
-families:
-  gemma4:
-    preferred: gemma4-12b
-    balanced: gemma4-e4b
-    # compact: gemma4-e2b    # 2.9 GB, ~140 tok/s
-    aliases: [gemma]
-  # qwen38:
-  #   preferred: qwen38-27b         # Q4_K_M, one block on the CPU
-  #   balanced: qwen38-27b-iq4xs    # fully on the GPU
-  # The order is preference, not size: the 35B MoE needs less VRAM than the
-  # dense 9B but processes prompts on the CPU.
-  # ornith:
-  #   preferred: ornith-9b
-  #   balanced: ornith-35b
-
-policy:
-  default_class: interactive
-  classes:
-    # A model that served an interactive request within hot_ttl is "hot":
-    # background work may not evict it.
-    # priority also weighs a class's recent requests when choosing which
-    # model to evict (see eviction).
-    interactive: { priority: 100, hot_ttl: 5m }
-    background:  { priority: 30 }
-    batch:       { priority: 10 }
-  # Which models to evict among those the rules allow. "cost": keep the ones
-  # that would be expensive to lose (reload time x recent demand, weighted
-  # by class priority); "lru": least recently used first.
-  eviction: cost
-  # Keeps two models that do not fit together from pushing each other out
-  # on every step: batch work does not evict a model background used this
-  # recently, and background (batch) work does not replace a model loaded
-  # for background (batch) work before it has been resident this long.
-  # Interactive work is not held back. "0s" disables.
-  min_residency: 30s
-  # Bound on how long batch work waits behind background: a batch job that
-  # has made no progress for this long gets one step even while background
-  # has work queued, and may take a model background is using (never a hot
-  # or pinned one). "0s" = batch runs only when background leaves room.
-  batch_max_starvation: 2m
-  # Quiet period after the last interactive step before background may start.
-  interactive_idle_before_background: 2s
-  # Under continuous interactive traffic, let one background/batch step run
-  # alongside it once the background queue has made no progress for this
-  # long. "0s" = strict exclusivity (background may starve). Durations need
-  # a unit: 3s, 500ms.
-  background_max_starvation: 3s
-  # How much of the time under continuous interactive load such steps may
-  # run: after a step of length d the next waits d*(1/share - 1). On a 4060
-  # Ti with six chatting clients, 0.5 took chat p50 from 4.0 s to 2.7 s and
-  # halved background throughput; 0.25 gave 2.5 s and a quarter. 1 = the
-  # next step may start as soon as the previous one is done (0.1).
-  background_share: 0.5
-  embedding_chunk_size: 32
+    args: ["--jinja"]

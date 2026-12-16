@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/job"
 )
 
 // Budget 15488 (16000 - 512 headroom). big + other do not fit together.

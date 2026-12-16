@@ -3,7 +3,7 @@ package model
 import (
 	"testing"
 
-	"github.com/w512/gridcore/internal/gguf/gguftest"
+	"github.com/redxzeta/VRAMancer/internal/gguf/gguftest"
 )
 
 // Offload flags. The layouts and expected numbers follow what llama.cpp
@@ -13,27 +13,24 @@ func TestParsePlacement(t *testing.T) {
 	cases := []struct {
 		args     []string
 		gpu, moe int
-		patterns int
 	}{
-		{nil, -1, 0, 0},
-		{[]string{"--temp", "1.0"}, -1, 0, 0},
-		{[]string{"-ngl", "64"}, 64, 0, 0},
-		{[]string{"--n-gpu-layers=64"}, 64, 0, 0},
-		{[]string{"--gpu-layers", "0"}, 0, 0, 0},
-		{[]string{"-ngl", "auto"}, -1, 0, 0}, // not modelled, noted
-		{[]string{"--cpu-moe"}, -1, -1, 0},
-		{[]string{"-cmoe"}, -1, -1, 0},
-		{[]string{"--n-cpu-moe", "12"}, -1, 12, 0},
-		{[]string{"-ncmoe=12"}, -1, 12, 0},
-		{[]string{"--cpu-moe", "--n-cpu-moe", "3"}, -1, -1, 0}, // all wins
-		{[]string{"-ot", `\.ffn_.*_exps\.=CPU`}, -1, 0, 1},
-		{[]string{"--override-tensor", "exps=CPU,attn=CUDA1"}, -1, 0, 1},
-		{[]string{"-ot", "exps=cpu"}, -1, 0, 1},
+		{nil, -1, 0},
+		{[]string{"--temp", "1.0"}, -1, 0},
+		{[]string{"-ngl", "64"}, 64, 0},
+		{[]string{"--n-gpu-layers=64"}, 64, 0},
+		{[]string{"--gpu-layers", "0"}, 0, 0},
+		{[]string{"-ngl", "auto"}, -1, 0}, // not modelled, noted
+		{[]string{"--cpu-moe"}, -1, -1},
+		{[]string{"-cmoe"}, -1, -1},
+		{[]string{"--n-cpu-moe", "12"}, -1, 12},
+		{[]string{"-ncmoe=12"}, -1, 12},
+		{[]string{"--cpu-moe", "--n-cpu-moe", "3"}, -1, -1}, // all wins
+
 	}
 	for _, c := range cases {
 		pl := parsePlacement(c.args)
-		if pl.gpuLayers != c.gpu || pl.cpuMoE != c.moe || len(pl.cpuPatterns) != c.patterns {
-			t.Errorf("%v: gpu=%d moe=%d patterns=%d, want %d/%d/%d", c.args, pl.gpuLayers, pl.cpuMoE, len(pl.cpuPatterns), c.gpu, c.moe, c.patterns)
+		if pl.gpuLayers != c.gpu || pl.cpuMoE != c.moe {
+			t.Errorf("%v: got %d/%d, want %d/%d", c.args, pl.gpuLayers, pl.cpuMoE, c.gpu, c.moe)
 		}
 	}
 	if pl := parsePlacement([]string{"-ngl", "auto"}); len(pl.notes) == 0 {
@@ -81,7 +78,8 @@ func TestEstimateNGLLeavesLowBlocksOnHost(t *testing.T) {
 	if part.HostWeightsMB < hostLo || part.HostWeightsMB > hostHi {
 		t.Errorf("host weights = %d MB, want ~3 blocks (%d..%d)", part.HostWeightsMB, hostLo, hostHi)
 	}
-	if part.WeightsMB+part.HostWeightsMB != full.WeightsMB {
+	// Each pool rounds up independently to a whole MiB.
+	if extra := part.WeightsMB + part.HostWeightsMB - full.WeightsMB; extra < 0 || extra > 1 {
 		t.Errorf("weights must be conserved: %d + %d != %d", part.WeightsMB, part.HostWeightsMB, full.WeightsMB)
 	}
 	// KV shrinks with the blocks: 37/40 of 1280 MB.
@@ -98,13 +96,6 @@ func TestEstimateNGLLeavesLowBlocksOnHost(t *testing.T) {
 	none := EstimateVRAM(&Spec{RuntimeType: "llamacpp", Path: path, Ctx: 8192, Parallel: 2, Args: []string{"-ngl", "0"}})
 	if none.WeightsMB != 0 || none.KVMB != 0 || none.OverheadMB != cudaContextMB {
 		t.Errorf("-ngl 0 should leave only the CUDA context: %s", none)
-	}
-
-	// On unified memory the blocks left on the host take the same RAM, so
-	// offloading saves nothing and the estimate says so.
-	uPart := EstimateVRAM(&Spec{RuntimeType: "llamacpp", Path: path, Ctx: 8192, Parallel: 2, Args: []string{"-ngl", "38"}, Unified: true})
-	if uPart.TotalMB < part.TotalMB+part.HostWeightsMB || !hasNote(uPart, "save no memory") {
-		t.Errorf("unified -ngl 38 must count the host weights: %s", uPart)
 	}
 }
 
@@ -173,7 +164,8 @@ func TestEstimateSkipsMTPBlock(t *testing.T) {
 	if !hasNote(part, "2 block(s)") {
 		t.Errorf("expected 2 host blocks: %v", part.Notes)
 	}
-	if part.WeightsMB+part.HostWeightsMB != full.WeightsMB {
+	// Each pool rounds up independently to a whole MiB.
+	if extra := part.WeightsMB + part.HostWeightsMB - full.WeightsMB; extra < 0 || extra > 1 {
 		t.Errorf("weights must be conserved: %d + %d != %d", part.WeightsMB, part.HostWeightsMB, full.WeightsMB)
 	}
 	within(t, "qwen38-27b -ngl 64", part.TotalMB, 15250, 4)
@@ -232,7 +224,6 @@ func TestEstimateMoEExpertsOnHost(t *testing.T) {
 	full := EstimateVRAM(spec())
 	all := EstimateVRAM(spec("--cpu-moe"))
 	half := EstimateVRAM(spec("--n-cpu-moe", "20"))
-	ot := EstimateVRAM(spec("-ot", `\.ffn_(up|down|gate)_exps\.=CPU`))
 	t.Log(full)
 	t.Log(all)
 	t.Log(half)
@@ -261,9 +252,5 @@ func TestEstimateMoEExpertsOnHost(t *testing.T) {
 	}
 	if !hasNote(half, "experts of 20 block(s)") {
 		t.Errorf("expected 20 expert blocks on host: %v", half.Notes)
-	}
-	// The equivalent -ot rule gives the same answer.
-	if ot.WeightsMB != all.WeightsMB || ot.HostWeightsMB != all.HostWeightsMB {
-		t.Errorf("-ot exps=CPU should match --cpu-moe: %s vs %s", ot, all)
 	}
 }

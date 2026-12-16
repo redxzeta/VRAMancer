@@ -1,4 +1,4 @@
-// Package config loads, defaults and validates the GridCore YAML config.
+// Package config loads, defaults and validates the VRAMancer YAML config.
 //
 // The config is pure data: it does not touch the filesystem beyond reading
 // the file itself. Path existence is checked separately via CheckFiles so
@@ -13,14 +13,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/w512/gridcore/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/job"
 )
 
 // Runtime types known to the process supervisor.
@@ -57,16 +57,14 @@ type Config struct {
 }
 
 type Server struct {
-	Listen string `yaml:"listen"`
+	AdminListen string `yaml:"admin_listen"`
+	Listen      string `yaml:"listen"`
 	// AllowedHosts adds HTTP hostnames/IPs (without ports) to loopback and
 	// the concrete listen host. Wildcard listen addresses add no hosts.
 	AllowedHosts []string `yaml:"allowed_hosts"`
 }
 
 type GPU struct {
-	// Device selects the monitor: "auto", "nvidia:<idx>", "amdgpu:<idx>"
-	// (the idx-th amdgpu device in PCI address order), "apple" (Apple
-	// Silicon unified memory) or "simulation".
 	Device string `yaml:"device"`
 	// VRAMLimitMB caps the budget below the physical total. nil = no cap.
 	VRAMLimitMB *int `yaml:"vram_limit_mb"`
@@ -177,15 +175,13 @@ type Policy struct {
 	// load one background/batch step may run alongside it, once
 	// background_max_starvation has let it in. After a step of length d the
 	// next one waits d*(1/share - 1), so steps of any length add up to the
-	// share. Unset = 0.5: on the 4060 Ti under continuous chat it took
-	// interactive p50 from 4.0 s to 2.7 s and halved background throughput.
-	// 1 = the 0.1 behaviour; valid range (0, 1].
+	// share. Default 0.5, valid range (0, 1].
 	BackgroundShare    *float64 `yaml:"background_share"`
 	EmbeddingChunkSize int      `yaml:"embedding_chunk_size"`
 	// Eviction chooses victims among the models the residency rules allow:
 	// "cost" (default) keeps the models that would be expensive to lose,
 	// weighing reload time by recent demand; "lru" evicts the least recently
-	// used first (the 0.1 behaviour).
+	// used first.
 	Eviction string `yaml:"eviction"`
 	// MinResidency keeps models from pushing each other out on every step:
 	// batch work does not evict a model background used this recently, and
@@ -259,7 +255,11 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return Parse(raw)
+	c, err := Parse(raw)
+	if err == nil && len(c.Models) == 0 {
+		return nil, errors.New("configure at least one model")
+	}
+	return c, err
 }
 
 // Parse decodes YAML bytes, applies defaults and validates.
@@ -270,6 +270,9 @@ func Parse(raw []byte) (*Config, error) {
 	if err := dec.Decode(&c); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return nil, errors.New("expected a single YAML document")
+	}
 	c.applyDefaults()
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -278,14 +281,17 @@ func Parse(raw []byte) (*Config, error) {
 }
 
 func (c *Config) applyDefaults() {
+	if c.Server.AdminListen == "" {
+		c.Server.AdminListen = "127.0.0.1:8081"
+	}
 	if c.Server.Listen == "" {
 		c.Server.Listen = "127.0.0.1:8080"
 	}
 	if c.GPU.Device == "" {
-		c.GPU.Device = "auto"
+		c.GPU.Device = "nvidia:0"
 	}
 	if c.GPU.HeadroomMB == 0 {
-		c.GPU.HeadroomMB = DefaultHeadroomMB(c.GPU.Device)
+		c.GPU.HeadroomMB = 512
 	}
 	if c.GPU.PollInterval == 0 {
 		c.GPU.PollInterval = 500 * time.Millisecond
@@ -372,6 +378,18 @@ func (c *Config) Validate() error {
 	var errs []error
 	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 
+	for _, addr := range []string{c.Server.Listen, c.Server.AdminListen} {
+		ap, err := netip.ParseAddrPort(addr)
+		if err != nil || !ap.Addr().IsLoopback() || ap.Port() == 0 {
+			add("server: require a literal loopback address and port")
+		}
+	}
+	if c.Server.Listen == c.Server.AdminListen {
+		add("server: use separate admin and inference ports")
+	}
+	if c.GPU.SimulatedTotalMB <= 0 || c.GPU.SimulatedTotalMB > 1<<30 || c.GPU.HeadroomMB > 1<<30 {
+		add("invalid GPU memory bounds")
+	}
 	for _, host := range c.Server.AllowedHosts {
 		if !validServerHost(host) {
 			add("server.allowed_hosts %q: want a hostname or IP without a scheme, port or wildcard", host)
@@ -381,17 +399,24 @@ func (c *Config) Validate() error {
 	if c.GPU.HeadroomMB < 0 {
 		add("gpu.headroom_mb must be >= 0")
 	}
-	if c.GPU.PollInterval <= 0 {
-		add("gpu.poll_interval must be > 0")
+	minPoll := 100 * time.Millisecond
+	if c.GPU.Device == "simulation" {
+		minPoll = 5 * time.Millisecond
+	}
+	if c.GPU.PollInterval > 5*time.Second || c.GPU.PollInterval < minPoll {
+		add("gpu.poll_interval must be > 0 (%s to 5s)", minPoll)
 	}
 	if c.GPU.VRAMLimitMB != nil && *c.GPU.VRAMLimitMB <= 0 {
 		add("gpu.vram_limit_mb must be > 0 when set")
 	}
 	if !validDevice(c.GPU.Device) {
-		add("gpu.device %q: want auto, nvidia:<index>, amdgpu:<index>, apple or simulation", c.GPU.Device)
+		add("gpu.device %q: want nvidia:<index> or simulation", c.GPU.Device)
 	}
 
 	for name, rt := range c.Runtimes {
+		if (rt.Type == RuntimeSimulation) != (c.GPU.Device == "simulation") {
+			add("runtimes.%s: simulation monitor and runtime must be paired", name)
+		}
 		switch rt.Type {
 		case RuntimeLlamaCpp:
 			if rt.Binary == "" {
@@ -435,6 +460,17 @@ func (c *Config) Validate() error {
 			if !knownCapabilities[cap] {
 				add("models.%s.capabilities: unknown %q", id, cap)
 			}
+		}
+		if id == "" || len(id) > 128 || strings.ContainsAny(id, "/\\\r\n") {
+			add("invalid model id")
+		}
+		if rt.Type == RuntimeLlamaCpp {
+			if err := validateArgs(append(append([]string{}, rt.DefaultArgs...), m.Args...)); err != nil {
+				add("models.%s: %v", id, err)
+			}
+		}
+		if m.SimulatedVRAMMB > 1<<30 || m.Ctx > 1<<22 || m.Parallel > 32 || m.Parallel > m.Ctx {
+			add("models.%s: invalid size or concurrency", id)
 		}
 		if m.Ctx <= 0 {
 			add("models.%s.ctx must be > 0", id)
@@ -506,7 +542,7 @@ func (c *Config) Validate() error {
 			add("policy.classes: %v", err)
 		}
 	}
-	if c.Policy.EmbeddingChunkSize <= 0 {
+	if c.Policy.EmbeddingChunkSize <= 0 || c.Policy.EmbeddingChunkSize > 1024 {
 		add("policy.embedding_chunk_size must be > 0")
 	}
 	if c.Policy.InteractiveIdleBeforeBackground < 0 {
@@ -539,7 +575,12 @@ func (c *Config) CheckFiles() error {
 		if rt.Type == RuntimeSimulation {
 			continue
 		}
-		if _, err := os.Stat(rt.Binary); err != nil {
+		if !filepath.IsAbs(rt.Binary) {
+			errs = append(errs, fmt.Errorf("runtimes.%s.binary: absolute path required", name))
+		}
+		if st, err := os.Stat(rt.Binary); err == nil && (!st.Mode().IsRegular() || st.Mode()&0111 == 0) {
+			errs = append(errs, fmt.Errorf("runtimes.%s.binary: not executable", name))
+		} else if err != nil {
 			errs = append(errs, fmt.Errorf("runtimes.%s.binary: %w", name, err))
 		}
 	}
@@ -547,7 +588,9 @@ func (c *Config) CheckFiles() error {
 		if c.Runtimes[m.Runtime].Type == RuntimeSimulation {
 			continue
 		}
-		if _, err := os.Stat(m.Path); err != nil {
+		if st, err := os.Stat(m.Path); err == nil && !st.Mode().IsRegular() {
+			errs = append(errs, fmt.Errorf("models.%s.path: regular file required", id))
+		} else if err != nil {
 			errs = append(errs, fmt.Errorf("models.%s.path: %w", id, err))
 		}
 		if m.MMProj != "" {
@@ -599,43 +642,24 @@ func (m Model) HasCapability(cap string) bool {
 	return false
 }
 
-// DefaultConfigPath returns $XDG_CONFIG_HOME/gridcore/config.yaml.
+// DefaultConfigPath returns $XDG_CONFIG_HOME/vramancer/config.yaml.
 func DefaultConfigPath() string {
 	base := os.Getenv("XDG_CONFIG_HOME")
 	if base == "" {
 		home, _ := os.UserHomeDir()
 		base = filepath.Join(home, ".config")
 	}
-	return filepath.Join(base, "gridcore", "config.yaml")
+	return filepath.Join(base, "vramancer", "config.yaml")
 }
 
-// DefaultStateDir returns $XDG_STATE_HOME/gridcore.
+// DefaultStateDir returns $XDG_STATE_HOME/vramancer.
 func DefaultStateDir() string {
 	base := os.Getenv("XDG_STATE_HOME")
 	if base == "" {
 		home, _ := os.UserHomeDir()
 		base = filepath.Join(home, ".local", "state")
 	}
-	return filepath.Join(base, "gridcore")
-}
-
-// DefaultHeadroomMB is the headroom for device when the config sets none.
-// Unified memory gets more: its "external" usage (WindowServer, browsers)
-// swings by a few hundred MB, and overcommitting Metal does not fail the
-// load but breaks every running instance. On macOS "auto" means apple.
-func DefaultHeadroomMB(device string) int {
-	if unifiedDevice(device) {
-		return 1024
-	}
-	return 512
-}
-
-// Unified reports whether the device shares RAM with the host, so that a
-// model's CPU-side memory counts against the same budget as its GPU side.
-func (g GPU) Unified() bool { return unifiedDevice(g.Device) }
-
-func unifiedDevice(device string) bool {
-	return device == "apple" || device == "auto" && runtime.GOOS == "darwin"
+	return filepath.Join(base, "vramancer")
 }
 
 func validServerHost(host string) bool {
@@ -660,25 +684,12 @@ func validServerHost(host string) bool {
 }
 
 func validDevice(d string) bool {
-	if d == "auto" || d == "simulation" || d == "apple" {
+	if d == "simulation" {
 		return true
 	}
-	for _, prefix := range []string{"nvidia:", "amdgpu:"} {
-		idx, ok := strings.CutPrefix(d, prefix)
-		if !ok {
-			continue
-		}
-		if idx == "" {
-			return false
-		}
-		for _, r := range idx {
-			if r < '0' || r > '9' {
-				return false
-			}
-		}
-		return true
-	}
-	return false
+	idx, ok := strings.CutPrefix(d, "nvidia:")
+	n, err := strconv.ParseUint(idx, 10, 16)
+	return ok && err == nil && strconv.FormatUint(n, 10) == idx
 }
 
 func expandHome(p string) string {
@@ -697,4 +708,45 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// Only accept launch controls with understood memory and binding semantics.
+func validateArgs(args []string) error {
+	for i := 0; i < len(args); i++ {
+		flag, val, inline := strings.Cut(args[i], "=")
+		switch flag {
+		case "--jinja", "--cpu-moe", "-cmoe", "--no-mmap":
+			if inline {
+				return fmt.Errorf("unexpected value for %s", flag)
+			}
+			continue
+		case "--flash-attn", "-fa", "-ngl", "--gpu-layers", "--n-gpu-layers", "-ncmoe", "--n-cpu-moe", "--cache-type-k", "--cache-type-v", "-ctk", "-ctv", "--threads", "-t":
+		default:
+			return errors.New("unsupported runtime argument")
+		}
+		if !inline {
+			i++
+			if i == len(args) {
+				return fmt.Errorf("missing value for %s", flag)
+			}
+			val = args[i]
+		}
+		switch flag {
+		case "--flash-attn", "-fa":
+			if val != "on" && val != "off" && val != "auto" {
+				return errors.New("invalid flash attention mode")
+			}
+		case "--cache-type-k", "--cache-type-v", "-ctk", "-ctv":
+			switch val {
+			case "f16", "f32", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1":
+			default:
+				return errors.New("unsupported KV cache type")
+			}
+		default:
+			if _, err := strconv.ParseUint(val, 10, 16); err != nil {
+				return fmt.Errorf("invalid value for %s", flag)
+			}
+		}
+	}
+	return nil
 }

@@ -1,0 +1,31 @@
+[Unit]
+Description=VRAMancer GPU inference scheduler
+After=local-fs.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=vramancer
+Group=vramancer
+StateDirectory=vramancer
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/vramancer
+EnvironmentFile=/etc/vramancer/credentials
+ExecStart=/usr/local/bin/vramancer serve --config /etc/vramancer/config.yaml --state-dir /var/lib/vramancer
+Restart=on-failure
+RestartSec=10s
+KillMode=mixed
+TimeoutStopSec=45s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Cooperating processes use a private per-UID port-lock directory here.
+ReadWritePaths=/tmp
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

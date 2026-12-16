@@ -16,7 +16,7 @@ const dashboardCSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 
 
 // adminUI serves the dashboard: one page compiled into the binary that polls
 // /admin/state and keeps a few minutes of history for its charts in the
-// browser. Read-only, like `gridcore status`.
+// browser. Read-only, like `vramancer status`.
 func (s *Server) adminUI(w http.ResponseWriter, _ *http.Request) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")

@@ -7,9 +7,9 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/residency"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/residency"
 )
 
 const preloadRetryDelay = 5 * time.Second
@@ -39,7 +39,7 @@ func (s *Scheduler) queuePreload(id string) *preloadState {
 }
 
 // retryPreloads visits pinned models first. A waiting model does not block
-// smaller preloads; unified-memory admission still allows only one load.
+// smaller preloads; admission still allows only one load.
 func (s *Scheduler) retryPreloads(now time.Time) {
 	if s.shuttingDown || len(s.preloads) == 0 {
 		return

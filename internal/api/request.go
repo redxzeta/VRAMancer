@@ -12,19 +12,20 @@ import (
 	"strings"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	"github.com/w512/gridcore/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/scheduler"
 )
 
-// Request headers understood by GridCore.
+// Request headers understood by VRAMancer.
 const (
-	HeaderClass   = "X-GridCore-Class"
-	HeaderMaxWait = "X-GridCore-Max-Wait-Ms"
-	HeaderQuality = "X-GridCore-Quality"
-	HeaderJobID   = "X-GridCore-Job-Id"
-	HeaderModel   = "X-GridCore-Model"
-	HeaderFamily  = "X-GridCore-Family"
-	HeaderQueueMS = "X-GridCore-Queue-Ms"
+	HeaderClass   = "X-VRAMancer-Class"
+	HeaderMaxWait = "X-VRAMancer-Max-Wait-Ms"
+	HeaderQuality = "X-VRAMancer-Quality"
+	HeaderJobID   = "X-VRAMancer-Job-Id"
+	HeaderModel   = "X-VRAMancer-Model"
+	HeaderFamily  = "X-VRAMancer-Family"
+	HeaderQueueMS = "X-VRAMancer-Queue-Ms"
 )
 
 // apiError is a client-facing error with an HTTP status.
@@ -53,7 +54,7 @@ type inferenceRequest struct {
 	family   string
 	variants []string
 
-	// body is the request with GridCore fields stripped and the model
+	// body is the request with VRAMancer fields stripped and the model
 	// rewritten to the resolved id (for a family, at grant time).
 	// Re-marshalled per step.
 	body map[string]json.RawMessage
@@ -64,7 +65,7 @@ type inferenceRequest struct {
 }
 
 // parseInferenceRequest reads and validates the body. Class precedence:
-// header, body "gridcore" object, "model@class" suffix, policy default.
+// header, body "vramancer" object, "model@class" suffix, policy default.
 func parseInferenceRequest(r *http.Request, kind job.Kind, cfg *config.Config, maxBody int64) (*inferenceRequest, *apiError) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
@@ -78,13 +79,30 @@ func parseInferenceRequest(r *http.Request, kind job.Kind, cfg *config.Config, m
 			return nil, &apiError{status: http.StatusRequestEntityTooLarge, typ: "invalid_request_error", code: "body_too_large",
 				msg: fmt.Sprintf("request body exceeds %d bytes", maxBody)}
 		}
-		return nil, badRequest("invalid_body", "could not read request body: "+err.Error())
+		return nil, badRequest("invalid_body", "could not read request body")
 	}
-	var body map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil, badRequest("invalid_json", "request body is not a JSON object: "+err.Error())
+	// Bound the number of map allocations while decoding, before a large
+	// object can expand into millions of fields. Reject ambiguous duplicates.
+	body := make(map[string]json.RawMessage)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, badRequest("invalid_json", "expected a JSON object")
 	}
-
+	for dec.More() {
+		if len(body) >= 128 {
+			return nil, badRequest("invalid_body", "too many request fields")
+		}
+		tok, err := dec.Token()
+		key, ok := tok.(string)
+		var val json.RawMessage
+		if err != nil || !ok || body[key] != nil || dec.Decode(&val) != nil {
+			return nil, badRequest("invalid_json", "invalid or duplicate request field")
+		}
+		body[key] = val
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') || len(bytes.TrimSpace(raw[dec.InputOffset():])) != 0 {
+		return nil, badRequest("invalid_json", "invalid request body")
+	}
 	req := &inferenceRequest{kind: kind, body: body, steps: 1}
 
 	// model (required) and optional @class suffix
@@ -102,17 +120,17 @@ func parseInferenceRequest(r *http.Request, kind job.Kind, cfg *config.Config, m
 		modelName, suffixClass = name, cls
 	}
 
-	// body "gridcore": {"class": "...", "max_wait_ms": N, "quality": "..."}
+	// body "vramancer": {"class": "...", "max_wait_ms": N, "quality": "..."}
 	var bodyOpts struct {
 		Class     string `json:"class"`
 		MaxWaitMS *int64 `json:"max_wait_ms"`
 		Quality   string `json:"quality"`
 	}
-	if rawOpts, ok := body["gridcore"]; ok {
+	if rawOpts, ok := body["vramancer"]; ok {
 		if err := json.Unmarshal(rawOpts, &bodyOpts); err != nil {
-			return nil, badRequest("invalid_gridcore", `"gridcore" must be an object like {"class":"background","max_wait_ms":5000}`)
+			return nil, badRequest("invalid_vramancer", `"vramancer" must be an object like {"class":"background","max_wait_ms":5000}`)
 		}
-		delete(body, "gridcore")
+		delete(body, "vramancer")
 	}
 
 	// class precedence
@@ -127,20 +145,20 @@ func parseInferenceRequest(r *http.Request, kind job.Kind, cfg *config.Config, m
 	}
 	class, err := job.ParseClass(strings.ToLower(strings.TrimSpace(classStr)))
 	if err != nil {
-		return nil, badRequest("invalid_class", err.Error())
+		return nil, badRequest("invalid_class", "invalid workload class")
 	}
 	req.class = class
 
 	// max_wait precedence: header, body
 	if v := r.Header.Get(HeaderMaxWait); v != "" {
 		ms, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		if err != nil || ms < 0 {
-			return nil, badRequest("invalid_max_wait", HeaderMaxWait+" must be a non-negative integer")
+		if err != nil || ms < 0 || ms > scheduler.MaxWait.Milliseconds() {
+			return nil, badRequest("invalid_max_wait", HeaderMaxWait+" must be between 0 and 600000")
 		}
 		req.maxWait = time.Duration(ms) * time.Millisecond
 	} else if bodyOpts.MaxWaitMS != nil {
-		if *bodyOpts.MaxWaitMS < 0 {
-			return nil, badRequest("invalid_max_wait", "gridcore.max_wait_ms must be non-negative")
+		if *bodyOpts.MaxWaitMS < 0 || *bodyOpts.MaxWaitMS > scheduler.MaxWait.Milliseconds() {
+			return nil, badRequest("invalid_max_wait", "vramancer.max_wait_ms must be between 0 and 600000")
 		}
 		req.maxWait = time.Duration(*bodyOpts.MaxWaitMS) * time.Millisecond
 	}
@@ -161,7 +179,7 @@ func parseInferenceRequest(r *http.Request, kind job.Kind, cfg *config.Config, m
 		}
 		quality, err := config.ParseQuality(strings.ToLower(strings.TrimSpace(qualityStr)))
 		if err != nil {
-			return nil, badRequest("invalid_quality", err.Error())
+			return nil, badRequest("invalid_quality", "invalid quality")
 		}
 		var media []string // capabilities the message content needs
 		if kind == job.Chat {
@@ -194,28 +212,52 @@ func parseInferenceRequest(r *http.Request, kind job.Kind, cfg *config.Config, m
 		req.family = fam
 	} else {
 		return nil, &apiError{status: http.StatusNotFound, typ: "invalid_request_error", code: "model_not_found",
-			msg: fmt.Sprintf("model %q is not configured", modelName)}
+			msg: "model is not configured"}
 	}
 
 	if rawStream, ok := body["stream"]; ok {
-		_ = json.Unmarshal(rawStream, &req.stream)
+		if json.Unmarshal(rawStream, &req.stream) != nil {
+			return nil, badRequest("invalid_stream", "stream must be a boolean")
+		}
 	}
 
 	// Embeddings: chunk batches, never the tokens of a single input.
 	if kind == job.Embedding {
+		if req.stream {
+			return nil, badRequest("invalid_stream", "embeddings do not stream")
+		}
 		rawInput, ok := body["input"]
 		if !ok {
 			return nil, badRequest("input_required", "input is required")
 		}
-		var arr []json.RawMessage
-		if err := json.Unmarshal(rawInput, &arr); err == nil {
+		if len(rawInput) > 0 && rawInput[0] == '[' {
+			var arr []json.RawMessage
+			dec := json.NewDecoder(bytes.NewReader(rawInput))
+			_, _ = dec.Token()
+			for dec.More() {
+				if len(arr) >= 1024 {
+					return nil, badRequest("input_limit", "maximum 1024 input elements")
+				}
+				var item json.RawMessage
+				if dec.Decode(&item) != nil {
+					return nil, badRequest("invalid_input", "invalid input")
+				}
+				arr = append(arr, item)
+			}
+
 			if len(arr) == 0 {
 				return nil, badRequest("input_empty", "input must not be empty")
 			}
 			if isEmbeddingBatch(arr) {
+				if len(raw)-len(rawInput) > 64<<10 {
+					return nil, badRequest("body_too_large", "embedding options too large")
+				}
 				req.input = arr
 				if n, size := len(arr), cfg.Policy.EmbeddingChunkSize; n > size {
 					req.steps = (n + size - 1) / size
+					if req.steps > scheduler.MaxSteps {
+						return nil, badRequest("step_limit", "too many embedding chunks")
+					}
 				}
 			}
 		}

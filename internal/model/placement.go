@@ -2,7 +2,6 @@ package model
 
 import (
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 )
@@ -17,10 +16,10 @@ import (
 // left on the CPU. n_layer_all includes MTP (nextn) blocks, which are never
 // loaded at all. Verified against `load_tensors:` output of b11060.
 type placement struct {
-	gpuLayers   int              // -ngl N; -1 = not set (all)
-	cpuMoE      int              // --n-cpu-moe N; -1 = --cpu-moe (all); 0 = none
-	cpuPatterns []*regexp.Regexp // -ot <regex>=CPU
-	notes       []string
+	gpuLayers int // -ngl N; -1 = not set (all)
+	cpuMoE    int // --n-cpu-moe N; -1 = --cpu-moe (all); 0 = none
+
+	notes []string
 }
 
 // parsePlacement reads the offload flags out of args. Unknown values are
@@ -54,24 +53,7 @@ func parsePlacement(args []string) placement {
 				pl.cpuMoE = n
 			}
 		}
-		if val, ok := get(i, "-ot", "--override-tensor"); ok {
-			for _, rule := range strings.Split(val, ",") {
-				pat, buf, found := strings.Cut(rule, "=")
-				if !found {
-					continue
-				}
-				if !strings.EqualFold(strings.TrimSpace(buf), "CPU") {
-					pl.notes = append(pl.notes, fmt.Sprintf("-ot %s: only =CPU is modelled", rule))
-					continue
-				}
-				re, err := regexp.Compile(strings.TrimSpace(pat))
-				if err != nil {
-					pl.notes = append(pl.notes, fmt.Sprintf("-ot %s: %v", rule, err))
-					continue
-				}
-				pl.cpuPatterns = append(pl.cpuPatterns, re)
-			}
-		}
+
 	}
 	return pl
 }
@@ -92,16 +74,6 @@ func (pl placement) firstGPUBlock(nLayerAll int) (first int, outputOnGPU bool) {
 // expertsOnCPU reports whether the expert tensors of block i stay on the host.
 func (pl placement) expertsOnCPU(i int) bool {
 	return pl.cpuMoE == -1 || i < pl.cpuMoE
-}
-
-// overriddenToCPU reports whether an explicit -ot rule pins name to the host.
-func (pl placement) overriddenToCPU(name string) bool {
-	for _, re := range pl.cpuPatterns {
-		if re.MatchString(name) {
-			return true
-		}
-	}
-	return false
 }
 
 // blockIndex parses "blk.<i>." prefixes; ok is false for non-block tensors.

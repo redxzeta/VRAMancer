@@ -13,17 +13,18 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	"github.com/w512/gridcore/internal/gpu"
-	"github.com/w512/gridcore/internal/job"
-	"github.com/w512/gridcore/internal/metrics"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/portalloc"
-	"github.com/w512/gridcore/internal/procname"
-	"github.com/w512/gridcore/internal/residency"
-	"github.com/w512/gridcore/internal/runtime"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	"github.com/redxzeta/VRAMancer/internal/gpu"
+	"github.com/redxzeta/VRAMancer/internal/job"
+	"github.com/redxzeta/VRAMancer/internal/metrics"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/portalloc"
+	"github.com/redxzeta/VRAMancer/internal/procname"
+	"github.com/redxzeta/VRAMancer/internal/residency"
+	"github.com/redxzeta/VRAMancer/internal/runtime"
 )
 
 // Options tune the loop. Zero values mean defaults.
@@ -71,6 +72,7 @@ type Scheduler struct {
 	opts     Options
 	log      *slog.Logger
 
+	sending sync.RWMutex
 	events  chan event
 	stopped chan struct{}
 
@@ -89,32 +91,19 @@ type Scheduler struct {
 	disabled  map[string]string // model id -> reason
 	ring      *eventRing
 
-	snap       gpu.Snapshot
-	snapOK     bool
-	polling    bool
-	externalMB int
-	// externalSettle is the number of upcoming snapshots that may not raise
-	// externalMB. Set when an instance goes away: nvidia-smi answers
-	// memory.used and the process list in two calls, so a process that
-	// exits between them shows up as unattributed "external" memory for one
-	// poll and would trigger a spurious eviction.
-	externalSettle int
-	gpuName        string
-	// names resolves the PIDs of each snapshot outside the loop (ps on
-	// macOS spawns a process); procNames holds the latest result.
-	names     *procname.Cache
-	procNames map[int]string
+	snap        gpu.Snapshot
+	snapOK      bool
+	polling     bool
+	externalMB  int
+	generation  uint64
+	reconciled  bool
+	gpuName     string
+	profileKeys map[string]string
+	names       *procname.Cache
+	procNames   map[int]string
 
-	// Unified memory: the damped host memory pressure, a recent device
-	// out-of-memory report and the OOM counts already seen per instance
-	// (see pressure.go).
-	pressure    gpu.Pressure
-	pressureLow time.Time
-	oomUntil    time.Time
-	lastRelief  time.Time
-	reliefUntil time.Time
-	reliefModel string
-	ooms        map[runtime.Instance]int
+	oomUntil time.Time
+	ooms     map[runtime.Instance]int
 
 	runningInteractive int
 	lastInteractiveEnd time.Time
@@ -127,8 +116,8 @@ type Scheduler struct {
 	mode         string
 	shuttingDown bool
 
-	snapFailures int  // consecutive gpu snapshot failures, for log rate-limiting
-	profileErr   bool // last profile write failed (logged once)
+	settleUntil  time.Time
+	snapFailures int // consecutive gpu snapshot failures, for log rate-limiting
 
 	loads    map[string][]time.Time // successful loads per model within thrashWindow
 	thrashAt map[string]time.Time   // last thrash warning per model
@@ -159,33 +148,40 @@ func New(cfg *config.Config, runtimes map[string]runtime.Runtime, mon gpu.Monito
 	if m == nil {
 		m = metrics.New()
 	}
-	if err := checkPinnedFit(cfg); err != nil {
+	specs := model.FromConfig(cfg)
+	if err := model.Prepare(specs); err != nil {
 		return nil, err
 	}
+	if limit := cfg.GPU.VRAMLimitMB; limit != nil {
+		if err := CheckPinnedFit(cfg, specs, *limit); err != nil {
+			return nil, err
+		}
+	}
 	s := &Scheduler{
-		cfg:       cfg,
-		specs:     model.FromConfig(cfg),
-		runtimes:  runtimes,
-		gpu:       mon,
-		store:     store,
-		m:         m,
-		opts:      opts,
-		log:       opts.Logger.With("component", "scheduler"),
-		events:    make(chan event, 256),
-		stopped:   make(chan struct{}),
-		q:         newQueue(),
-		jobs:      map[string]*jobState{},
-		ports:     portalloc.New(),
-		binaryIDs: map[string]string{},
-		breakers:  map[string]*breaker{},
-		disabled:  map[string]string{},
-		preloads:  map[string]*preloadState{},
-		ring:      newEventRing(eventBuffer),
-		mode:      "idle",
-		loads:     map[string][]time.Time{},
-		thrashAt:  map[string]time.Time{},
-		ooms:      map[runtime.Instance]int{},
-		names:     procname.NewCache(opts.ProcessName),
+		cfg:         cfg,
+		specs:       specs,
+		profileKeys: map[string]string{},
+		runtimes:    runtimes,
+		gpu:         mon,
+		store:       store,
+		m:           m,
+		opts:        opts,
+		log:         opts.Logger.With("component", "scheduler"),
+		events:      make(chan event, 256),
+		stopped:     make(chan struct{}),
+		q:           newQueue(),
+		jobs:        map[string]*jobState{},
+		ports:       portalloc.New(),
+		binaryIDs:   map[string]string{},
+		breakers:    map[string]*breaker{},
+		disabled:    map[string]string{},
+		preloads:    map[string]*preloadState{},
+		ring:        newEventRing(eventBuffer),
+		mode:        "idle",
+		loads:       map[string][]time.Time{},
+		thrashAt:    map[string]time.Time{},
+		ooms:        map[runtime.Instance]int{},
+		names:       procname.NewCache(opts.ProcessName),
 	}
 	weights := map[job.Class]float64{}
 	for c, p := range cfg.Policy.Classes {
@@ -209,17 +205,13 @@ func New(cfg *config.Config, runtimes map[string]runtime.Runtime, mon gpu.Monito
 	return s, nil
 }
 
-// checkPinnedFit rejects a configuration whose pinned models cannot fit in
-// an explicitly configured VRAM budget. Pinned models are loaded at start
-// and never evicted, so this would otherwise fail on every boot. Without
-// vram_limit_mb the device total is unknown until the first snapshot; that
-// case is reported at preload time instead.
-func checkPinnedFit(cfg *config.Config) error {
-	if cfg.GPU.VRAMLimitMB == nil {
-		return nil
+// CheckPinnedFit rejects permanently impossible pinned sets before startup
+// when a device capacity or explicit limit is available.
+func CheckPinnedFit(cfg *config.Config, specs map[string]*model.Spec, total int) error {
+	if limit := cfg.GPU.VRAMLimitMB; limit != nil {
+		total = min(total, *limit)
 	}
-	budget := *cfg.GPU.VRAMLimitMB - cfg.GPU.HeadroomMB
-	specs := model.FromConfig(cfg)
+	budget := total - cfg.GPU.HeadroomMB
 	need := 0
 	var ids []string
 	for _, id := range sortedSpecIDs(specs) {
@@ -227,24 +219,26 @@ func checkPinnedFit(cfg *config.Config) error {
 		if !sp.Pinned {
 			continue
 		}
-		est := model.EstimateVRAM(sp).TotalMB
+		est := sp.EstimateVRAMMB()
 		if est <= 0 {
 			continue // unknown file; the load will tell
 		}
-		need += est + cfg.GPU.HeadroomMB
+		need += est
 		ids = append(ids, fmt.Sprintf("%s ~%d MB", id, est))
 	}
-	if need > budget {
-		return fmt.Errorf("pinned models (%s) need about %d MB but gpu.vram_limit_mb %d minus headroom %d leaves %d MB",
-			strings.Join(ids, ", "), need, *cfg.GPU.VRAMLimitMB, cfg.GPU.HeadroomMB, budget)
+	if need > 0 {
+		need += cfg.GPU.HeadroomMB
+	} // one cold start at a time
+	if need > 0 && need > budget {
+		return fmt.Errorf("pinned models (%s) need about %d MB but capacity %d minus headroom %d leaves %d MB",
+			strings.Join(ids, ", "), need, total, cfg.GPU.HeadroomMB, budget)
 	}
 	return nil
 }
 
 // RuntimeID identifies the runtime build for profile keys: the version the
 // adapter reports (llama.cpp: build number, commit and GPU backend), or the
-// binary's path, mtime and size when it cannot tell. `gridcore bench` and
-// `gridcore profiles` use it to agree with the scheduler on keys.
+// binary metadata if the version is unavailable.
 func RuntimeID(rc config.Runtime, rt runtime.Runtime) string {
 	if v, ok := rt.(runtime.Versioned); ok {
 		if id := v.Version(); id != "" {
@@ -265,12 +259,18 @@ func binaryID(rc config.Runtime) string {
 	return fmt.Sprintf("%s@%d:%d", rc.Binary, st.ModTime().Unix(), st.Size())
 }
 
+const (
+	MaxJobs  = 64
+	MaxSteps = 64
+	MaxWait  = 10 * time.Minute
+)
+
 // Submit enqueues a job. The returned Handle delivers Grants and the terminal
 // result. Submit fails synchronously only for malformed jobs or when the
 // scheduler is shutting down.
 func (s *Scheduler) Submit(j *job.Job) (*Handle, error) {
-	if j.Steps < 1 {
-		return nil, errors.New("scheduler: job must have at least one step")
+	if j.Steps < 1 || j.Steps > MaxSteps {
+		return nil, errors.New("scheduler: invalid step count")
 	}
 	switch {
 	case j.Family != "" && j.ModelID == "":
@@ -296,6 +296,9 @@ func (s *Scheduler) Submit(j *job.Job) (*Handle, error) {
 	if j.Enqueued.IsZero() {
 		j.Enqueued = s.opts.Now()
 	}
+	if j.MaxWait <= 0 || j.MaxWait > MaxWait {
+		j.MaxWait = MaxWait
+	}
 	h := newHandle(s, j)
 	js := &jobState{job: j, handle: h, steps: map[int]*residency.Entry{}, stepStart: map[int]time.Time{}}
 	if !s.send(evSubmit{js: js}) {
@@ -305,7 +308,7 @@ func (s *Scheduler) Submit(j *job.Job) (*Handle, error) {
 	go func() {
 		select {
 		case <-j.Ctx.Done():
-			s.send(evCancel{id: j.ID})
+			h.Cancel()
 		case <-h.done:
 		}
 	}()
@@ -354,6 +357,8 @@ func (s *Scheduler) admin(op, id string) error {
 
 // send delivers an event to the loop unless it has exited.
 func (s *Scheduler) send(ev event) bool {
+	s.sending.RLock()
+	defer s.sending.RUnlock()
 	select {
 	case <-s.stopped:
 		return false
@@ -387,8 +392,7 @@ func (s *Scheduler) drainAfterStop() {
 				}
 				if e.inst != nil {
 					go func() {
-						_ = e.inst.Stop(context.Background())
-						reservation.Release()
+						stopLate(e.inst, reservation)
 					}()
 				} else {
 					reservation.Release()
@@ -407,28 +411,13 @@ func (s *Scheduler) now() time.Time { return s.opts.Now() }
 func (s *Scheduler) Run(ctx context.Context) error {
 	defer func() {
 		close(s.stopped)
+		s.sending.Lock()
+		s.sending.Unlock() // all concurrent senders have settled
 		s.drainAfterStop()
 	}()
 
-	// First snapshot synchronously: nothing can be admitted without a budget.
-	// nvidia-smi can fail transiently while another process is tearing down
-	// its GPU context, so try a few times before giving up on the fast path.
-	var snapErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		if snapErr = s.snapshotSync(ctx); snapErr == nil {
-			break
-		}
-		s.log.Debug("initial gpu snapshot failed", "attempt", attempt, "err", snapErr)
-		select {
-		case <-time.After(500 * time.Millisecond):
-		case <-ctx.Done():
-			s.shutdown()
-			return nil
-		}
-	}
-	if snapErr != nil {
-		s.log.Warn("initial gpu snapshot failed; nothing will be admitted until polling succeeds", "err", snapErr)
-	}
+	// Subsequent failures recover on the ordinary poll cadence.
+	_ = s.snapshotSync(ctx)
 	s.preload()
 
 	tick := time.NewTicker(s.opts.Tick)
@@ -440,10 +429,15 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			s.shutdown()
+			if s.res.Len() != 0 {
+				return errors.New("shutdown timed out with unverified child exits")
+			}
 			return nil
 		case ev := <-s.events:
 			s.handle(ev)
-			s.schedule()
+			if _, readOnly := ev.(evStateReq); !readOnly {
+				s.schedule()
+			}
 		case <-tick.C:
 			s.checkDeadlines()
 			s.schedule()
@@ -458,9 +452,10 @@ func (s *Scheduler) snapshotSync(ctx context.Context) error {
 	defer cancel()
 	snap, err := s.gpu.Snapshot(ctx)
 	if err != nil {
+		s.onSnapshot(evSnapshot{generation: s.generation, err: err})
 		return err
 	}
-	s.onSnapshot(evSnapshot{snap: snap, names: s.processNames(snap)})
+	s.onSnapshot(evSnapshot{generation: s.generation, snap: snap, names: s.processNames(snap)})
 	return nil
 }
 
@@ -469,15 +464,7 @@ func (s *Scheduler) pollGPU() {
 		return
 	}
 	s.polling = true
-	if w, ok := s.gpu.(gpu.PIDWatcher); ok {
-		var pids []int
-		for _, e := range s.res.All() {
-			if e.Instance != nil {
-				pids = append(pids, e.Instance.PID())
-			}
-		}
-		w.Watch(pids)
-	}
+	generation := s.generation
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -486,7 +473,7 @@ func (s *Scheduler) pollGPU() {
 		if err == nil {
 			names = s.processNames(snap)
 		}
-		s.send(evSnapshot{snap: snap, names: names, err: err})
+		s.send(evSnapshot{generation: generation, snap: snap, names: names, err: err})
 	}()
 }
 
@@ -528,8 +515,11 @@ func (s *Scheduler) shutdown() {
 		}
 	}
 stop:
+	for _, js := range s.jobs {
+		s.fail(js, ErrShuttingDown, "shutdown")
+	}
 	for _, e := range s.res.All() {
-		if e.Instance != nil && e.State != residency.Stopping {
+		if e.Instance != nil && e.State != residency.Stopping && e.State != residency.Quarantined {
 			// Past the drain deadline nothing is coming back; stop anyway
 			// rather than leak the process to the next start's reaper.
 			e.Running = 0
@@ -553,4 +543,11 @@ stop:
 			return
 		}
 	}
+}
+
+// Late results remain responsible for the lock after the loop exits.
+func stopLate(inst runtime.Instance, r *portalloc.Reservation) {
+	_ = inst.Stop(context.Background())
+	<-inst.Done()
+	r.Release()
 }

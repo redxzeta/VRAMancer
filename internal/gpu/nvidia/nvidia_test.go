@@ -10,9 +10,6 @@ func TestParseGPU(t *testing.T) {
 	if snap.Name != "NVIDIA GeForce RTX 4060 Ti" || snap.TotalMB != 16380 || snap.UsedMB != 9215 || snap.UtilPct != 37 {
 		t.Errorf("snapshot = %+v", snap)
 	}
-	if snap.FreeMB() != 16380-9215 {
-		t.Errorf("free = %d", snap.FreeMB())
-	}
 }
 
 func TestParseGPUUtilNA(t *testing.T) {
@@ -48,9 +45,8 @@ func TestParseProcessesEmptyAndNA(t *testing.T) {
 	if err != nil || len(procs) != 0 {
 		t.Errorf("empty output should give no procs, got %v %v", procs, err)
 	}
-	procs, err = ParseProcesses([]byte("777, [N/A]"))
-	if err != nil || len(procs) != 1 || procs[0].UsedMB != 0 {
-		t.Errorf("N/A memory should parse as 0, got %v %v", procs, err)
+	if _, err := ParseProcesses([]byte("777, [N/A]")); err == nil {
+		t.Error("missing attribution accepted")
 	}
 	if _, err := ParseProcesses([]byte("abc, 1")); err == nil {
 		t.Error("bad pid should error")

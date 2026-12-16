@@ -1,24 +1,17 @@
 package scheduler
 
 import (
-	"context"
-	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/w512/gridcore/internal/config"
-	gpusim "github.com/w512/gridcore/internal/gpu/simulation"
-	"github.com/w512/gridcore/internal/model"
-	"github.com/w512/gridcore/internal/runtime"
-	"github.com/w512/gridcore/internal/runtime/llamacpp"
-	rtsim "github.com/w512/gridcore/internal/runtime/simulation"
+	"github.com/redxzeta/VRAMancer/internal/config"
+	"github.com/redxzeta/VRAMancer/internal/model"
+	"github.com/redxzeta/VRAMancer/internal/runtime/llamacpp"
 )
 
-// Profiles survive reinstalling the same llama.cpp build (new mtime) and
-// start fresh for a different build.
+// The reported build identifier is independent of the file fingerprint.
 func TestRuntimeIDFollowsBuildNotFile(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "llama-server")
 	write := func(build string) config.Runtime {
@@ -29,7 +22,7 @@ func TestRuntimeIDFollowsBuildNotFile(t *testing.T) {
 		}
 		return config.Runtime{Type: config.RuntimeLlamaCpp, Binary: bin}
 	}
-	id := func(rc config.Runtime) string { return RuntimeID(rc, llamacpp.New("llamacpp", rc, "")) }
+	id := func(rc config.Runtime) string { return RuntimeID(rc, llamacpp.New(rc, "")) }
 
 	rc := write("11060")
 	first := id(rc)
@@ -56,157 +49,25 @@ func TestRuntimeIDFollowsBuildNotFile(t *testing.T) {
 	}
 }
 
-type versionedSim struct {
-	*rtsim.Runtime
-	v string
-}
-
-func (r versionedSim) Version() string { return r.v }
-
-// A profile using the current schema and binary identity can be carried over
-// to the reported build id when all launch settings still match.
-func TestBinaryIdentityProfileCarriedOver(t *testing.T) {
-	cfg, err := config.Parse([]byte(`
-gpu: { device: simulation, poll_interval: 10ms }
-runtimes:
-  sim: { type: simulation, port_range: [44900, 44949], default_args: ["-ngl", "0"] }
-models:
-  chat: { runtime: sim, capabilities: [chat], simulated_vram_mb: 9000, args: ["--jinja"] }
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	sp := model.FromConfig(cfg)["chat"]
-	store, _ := model.OpenStore("")
-	_ = store.Update(sp.ProfileKey("simulation", "Simulated GPU"), "chat", func(p *model.Profile) {
-		p.ObserveVRAM(8800)
-		p.ObserveLoad(2 * time.Second)
-	})
-
-	gpu := gpusim.New("Simulated GPU", 16000)
-	rt := versionedSim{rtsim.New("sim", gpu), "b11060-a1b2c3d"}
-	s, err := New(cfg, map[string]runtime.Runtime{"sim": rt}, gpu, store, nil,
-		Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { _ = s.Run(ctx); close(done) }()
-	defer func() { cancel(); <-done }()
-
-	key := sp.ProfileKey("b11060-a1b2c3d", "Simulated GPU")
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if p, ok := store.Get(key); ok {
-			if p.VRAMMB != 8800 || p.LoadMS != 2000 || p.Runtime != "b11060-a1b2c3d" || p.GPU != "Simulated GPU" {
-				t.Fatalf("carried-over profile = %+v", p)
-			}
-			return
+func TestAdmissionInvalidatesStaleProfile(t *testing.T) {
+	s := fixtureScheduler(t)
+	sp := s.specs["chat"]
+	for _, change := range []string{"defaults", "arguments", "build", "device"} {
+		old := *sp
+		build, device := "simulation", "test"
+		switch change {
+		case "defaults":
+			old.DefaultArgs = []string{"-ngl", "0"}
+		case "arguments":
+			old.Args = []string{"-ctk", "q8_0"}
+		case "build":
+			build = "old"
+		case "device":
+			device = "other"
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("matching binary profile was not carried over to the build-id key")
-}
-
-func TestAdmissionRejectsOutdatedRuntimeDefaults(t *testing.T) {
-	for _, source := range []string{"build", "binary", "v1_build", "v1_binary"} {
-		t.Run(source, func(t *testing.T) {
-			cfg, err := config.Parse([]byte(`
-gpu: {device: simulation}
-runtimes:
-  sim: {type: simulation, default_args: ["-ngl", "0"]}
-models:
-  chat: {runtime: sim, capabilities: [chat], simulated_vram_mb: 1000}
-`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			sp := model.FromConfig(cfg)["chat"]
-			key := sp.ProfileKey("build", "Simulated GPU")
-			switch source {
-			case "binary":
-				key = sp.ProfileKey("simulation", "Simulated GPU")
-			case "v1_build":
-				key = "90d07b2f9f2be3c1" // v1 key with build identity, no default_args
-			case "v1_binary":
-				key = "203addaf824e7114" // v1 key with binary identity, no default_args
-			}
-			store, _ := model.OpenStore("")
-			if err := store.Update(key, "chat", func(p *model.Profile) { p.ObserveVRAM(100) }); err != nil {
-				t.Fatal(err)
-			}
-			rc := cfg.Runtimes["sim"]
-			rc.DefaultArgs = nil // removing CPU offload must invalidate the measurement
-			cfg.Runtimes["sim"] = rc
-			mon := gpusim.New("Simulated GPU", 16000)
-			rt := versionedSim{rtsim.New("sim", mon), "build"}
-			s, err := New(cfg, map[string]runtime.Runtime{"sim": rt}, mon, store, nil,
-				Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.cancelLoads()
-			if err := s.snapshotSync(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			if need := s.needMB(s.specs["chat"]); need != 1000+cfg.GPU.HeadroomMB {
-				t.Errorf("admission reused outdated measurement: need %d MB", need)
-			}
-			if _, ok := store.Get(s.profileKey(s.specs["chat"])); ok {
-				t.Error("outdated profile became current during migration")
-			}
-		})
-	}
-}
-
-func TestAdmissionRejectsOutdatedModelArgs(t *testing.T) {
-	for _, source := range []string{"build", "binary", "v2_build", "v2_binary"} {
-		t.Run(source, func(t *testing.T) {
-			cfg, err := config.Parse([]byte(`
-gpu: {device: simulation}
-runtimes:
-  sim: {type: simulation}
-models:
-  chat: {runtime: sim, capabilities: [chat], simulated_vram_mb: 1000, args: ["--n-gpu-layers=999", "--n-gpu-layers=0"]}
-`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			sp := model.FromConfig(cfg)["chat"]
-			key := sp.ProfileKey("build", "Simulated GPU")
-			switch source {
-			case "binary":
-				key = sp.ProfileKey("simulation", "Simulated GPU")
-			case "v2_build":
-				key = "08817084fd1fb00c" // v2 sorted argv with build identity
-			case "v2_binary":
-				key = "2acf273c56b2201c" // v2 sorted argv with binary identity
-			}
-			store, _ := model.OpenStore("")
-			if err := store.Update(key, "chat", func(p *model.Profile) { p.ObserveVRAM(100) }); err != nil {
-				t.Fatal(err)
-			}
-			m := cfg.Models["chat"]
-			m.Args = []string{"--n-gpu-layers=0", "--n-gpu-layers=999"}
-			cfg.Models["chat"] = m
-			mon := gpusim.New("Simulated GPU", 16000)
-			rt := versionedSim{rtsim.New("sim", mon), "build"}
-			s, err := New(cfg, map[string]runtime.Runtime{"sim": rt}, mon, store, nil,
-				Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.cancelLoads()
-			if err := s.snapshotSync(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			if need := s.needMB(s.specs["chat"]); need != 1000+cfg.GPU.HeadroomMB {
-				t.Errorf("admission reused a measurement for different argument order: need %d MB", need)
-			}
-			if _, ok := store.Get(s.profileKey(s.specs["chat"])); ok {
-				t.Error("profile with lost argument ordering became current during migration")
-			}
-		})
+		s.store.Update(old.ProfileKey(build, device), sp.ID, func(p *model.Profile) { p.ObserveVRAM(15000) })
+		if s.floorMB(sp) != sp.EstimateVRAMMB() {
+			t.Fatal("stale measurement reused after change to", change)
+		}
 	}
 }
