@@ -2,10 +2,10 @@
 package nvidia
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -19,24 +19,36 @@ const (
 	csvFormat = "csv,noheader,nounits"
 )
 
-// Monitor reads one device by index.
-type Monitor struct {
-	Index  int
-	Binary string // defaults to "nvidia-smi" on PATH
+// Resolve the nvidia-smi index once. CUDA ordinals need not match it.
+type Monitor struct{ uuid string }
+
+var gpuUUID = regexp.MustCompile("^GPU-[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+
+func New(index string) (*Monitor, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := run(ctx, "--id="+index, "--query-gpu=uuid", "--format="+csvFormat)
+	if err != nil {
+		return nil, err
+	}
+	id := strings.TrimSpace(string(out))
+	if !gpuUUID.MatchString(id) {
+		return nil, fmt.Errorf("nvidia-smi: expected one full GPU UUID")
+	}
+	return &Monitor{uuid: id}, nil
 }
 
-// New creates a monitor for device idx.
-func New(idx int) *Monitor { return &Monitor{Index: idx, Binary: "nvidia-smi"} }
+func (m *Monitor) UUID() string { return m.uuid }
 
 // Snapshot implements gpu.Monitor.
 func (m *Monitor) Snapshot(ctx context.Context) (gpu.Snapshot, error) {
 	started := time.Now()
-	id := strconv.Itoa(m.Index)
-	gpuOut, err := m.run(ctx, "--id="+id, "--query-gpu="+gpuQuery, "--format="+csvFormat)
+	id := m.uuid
+	gpuOut, err := run(ctx, "--id="+id, "--query-gpu="+gpuQuery, "--format="+csvFormat)
 	if err != nil {
 		return gpu.Snapshot{}, err
 	}
-	procOut, err := m.run(ctx, "--id="+id, "--query-compute-apps="+procQuery, "--format="+csvFormat)
+	procOut, err := run(ctx, "--id="+id, "--query-compute-apps="+procQuery, "--format="+csvFormat)
 	if err != nil {
 		return gpu.Snapshot{}, err
 	}
@@ -48,18 +60,18 @@ func (m *Monitor) Snapshot(ctx context.Context) (gpu.Snapshot, error) {
 	if err != nil {
 		return gpu.Snapshot{}, err
 	}
+	snap.DeviceID = id
 	snap.Processes = procs
 	snap.At = started
 	return snap, nil
 }
 
-func (m *Monitor) run(ctx context.Context, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, m.Binary, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+func run(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "nvidia-smi", args...)
+	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("nvidia-smi %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("nvidia-smi query failed: %w", err)
 	}
 	return out, nil
 }

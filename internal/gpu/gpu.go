@@ -19,6 +19,7 @@ type ProcessUsage struct {
 // Snapshot is a point-in-time reading of one device.
 type Snapshot struct {
 	Name      string
+	DeviceID  string `json:"-"` // private identity for profile keys
 	TotalMB   int
 	UsedMB    int // all users, including non-VRAMancer processes
 	UtilPct   int // 0-100; -1 if unavailable

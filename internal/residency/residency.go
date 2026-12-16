@@ -327,17 +327,17 @@ const maxExactCandidates = 12
 // In lru mode cold idle entries go first, then
 // cold busy ones, then hot ones, least recently used first within each.
 func (s *Set) Victims(needMB int, c job.Class, now time.Time) []*Entry {
-	return s.VictimsFor(needMB, c, false, now)
+	return s.VictimsFor(needMB, c, false, now, "")
 }
 
-// VictimsFor is Victims for a requester that may be overdue (see protected).
-func (s *Set) VictimsFor(needMB int, c job.Class, overdue bool, now time.Time) []*Entry {
+// VictimsFor applies overdue policy and excludes the requested model.
+func (s *Set) VictimsFor(needMB int, c job.Class, overdue bool, now time.Time, keepID string) []*Entry {
 	if needMB <= 0 {
 		return []*Entry{}
 	}
 	var cands []*Entry
 	for _, e := range s.entries {
-		if e.State != Ready || e.Evicting {
+		if e.ID == keepID || e.State != Ready || e.Evicting {
 			continue
 		}
 		if p, _ := s.protected(e, c, overdue, now); p {

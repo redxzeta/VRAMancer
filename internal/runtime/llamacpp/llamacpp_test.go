@@ -18,6 +18,7 @@ import (
 	"github.com/redxzeta/VRAMancer/internal/config"
 	"github.com/redxzeta/VRAMancer/internal/model"
 	"github.com/redxzeta/VRAMancer/internal/runtime"
+	"golang.org/x/sys/unix"
 )
 
 // stubServer is a tiny Python HTTP server standing in for llama-server. It
@@ -40,6 +41,7 @@ if os.environ.get("STUB_IGNORE_TERM"):
 time.sleep(float(os.environ.get("STUB_DELAY", "0")))
 if os.environ.get("STUB_WARMUP_OOM"):
     oom()
+    print("cleanup\n" * 60, flush=True) # roll the OOM line out of the diagnostic tail
 if os.environ.get("STUB_OOM_AFTER"):
     threading.Timer(float(os.environ["STUB_OOM_AFTER"]), oom).start()
 class H(http.server.BaseHTTPRequestHandler):
@@ -497,7 +499,8 @@ func TestBoundedLogSurvivesFailure(t *testing.T) {
 	l.file = failedWriter{}
 	l.remaining = 10
 	l.Write([]byte("disk full\n"))
-	l.Write([]byte("CUDA out of memory\n"))
+	l.Write([]byte("CUDA out of memory"))
+	l.tail.finish()
 	if l.remaining != 0 || l.tail.OOMs() != 1 {
 		t.Fatal("log error interrupted output scanning")
 	}
@@ -506,3 +509,20 @@ func TestBoundedLogSurvivesFailure(t *testing.T) {
 type failedWriter struct{}
 
 func (failedWriter) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+func TestReconcileExitedBeforeWait(t *testing.T) {
+	cmd := exec.Command("true")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Wait()
+	pid := cmd.Process.Pid
+	var status unix.Siginfo
+	if err := unix.Waitid(unix.P_PID, pid, &status, unix.WEXITED|unix.WNOWAIT, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The pidfd proves exit even though /proc no longer exposes the executable.
+	if err := reap(RegistryEntry{PID: pid}); err != nil {
+		t.Fatal(err)
+	}
+}

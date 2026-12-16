@@ -214,8 +214,25 @@ func (s *Scheduler) planJobLimited(js *jobState, now time.Time, maxSteps int) {
 		case residency.Quarantined:
 			s.fail(js, ErrInstanceFailed, "quarantined")
 		case residency.Ready:
-			if !s.fresh() || !s.reconciled || s.committedMB() > s.budgetMB() {
+			if !s.fresh() || !s.reconciled {
 				js.reason = "waiting for GPU reconciliation"
+				return
+			}
+			if s.committedMB() > s.budgetMB() {
+				// External allocations can disappear. Our own recorded peaks
+				// persist, so waiting for another sample cannot resolve them.
+				js.reason = "waiting for VRAM"
+				if ent.Measured && ent.VRAMMB > s.capacityMB(sp) {
+					s.fail(js, ErrModelTooLarge, "admission")
+					return
+				}
+				if !s.res.Transitioning() {
+					gap := s.res.CommittedMB() - s.budgetMB() - s.pendingFreeMB()
+					if gap > 0 {
+						victims := s.res.VictimsFor(gap, js.job.Class, s.batchOverdue(js, now), now, id)
+						s.makeRoom(sp, victims, now)
+					}
+				}
 				return
 			}
 			select {
@@ -321,6 +338,11 @@ func (s *Scheduler) ensureLoaded(sp *model.Spec, c job.Class, overdue bool, now 
 	default:
 		return "waiting", nil
 	}
+	s.makeRoom(sp, victims, now)
+	return "evicting", nil
+}
+
+func (s *Scheduler) makeRoom(sp *model.Spec, victims []*residency.Entry, now time.Time) {
 	for _, v := range victims {
 		reason := "make room for " + sp.ID
 		if s.cfg.Policy.Eviction == config.EvictionCost {
@@ -328,7 +350,6 @@ func (s *Scheduler) ensureLoaded(sp *model.Spec, c job.Class, overdue bool, now 
 		}
 		s.evict(v, reason)
 	}
-	return "evicting", nil
 }
 
 // reloadSeconds is the stored load time of e's model, or 0 when unknown.
@@ -498,7 +519,7 @@ func (s *Scheduler) planLoad(sp *model.Spec, c job.Class, overdue bool, now time
 	if need > capacity-s.externalMB {
 		return admNone, 0, nil, nil
 	}
-	avail := s.availableMB()
+	avail := s.budgetMB() - s.committedMB() // include any existing deficit in the eviction target
 	if need <= avail {
 		return admFree, need, nil, nil
 	}
@@ -510,7 +531,7 @@ func (s *Scheduler) planLoad(sp *model.Spec, c job.Class, overdue bool, now time
 	if gap <= 0 {
 		return admEvict, 0, nil, nil
 	}
-	victims := s.res.VictimsFor(gap, c, overdue, now)
+	victims := s.res.VictimsFor(gap, c, overdue, now, sp.ID)
 	if victims == nil {
 		return admNone, 0, nil, nil
 	}

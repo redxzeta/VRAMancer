@@ -246,6 +246,7 @@ func (r *Runtime) Load(ctx context.Context, spec *model.Spec, port int) (runtime
 	close(registered)
 	go func() {
 		err := <-exited
+		tail.finish()
 		if logFile != nil {
 			if closeErr := logFile.Close(); closeErr != nil {
 				slog.Warn("child log close failed")
@@ -268,22 +269,25 @@ func (r *Runtime) Load(ctx context.Context, spec *model.Spec, port int) (runtime
 	if registration != nil {
 		return abort(fmt.Errorf("record child: %w", registration))
 	}
+	loadError := func(cause error) *LoadError {
+		return &LoadError{Model: spec.ID, Cause: cause, tail: tail.String(), Summary: tail.Summary()}
+	}
 	// Wait for readiness.
 	tick := time.NewTicker(r.HealthInterval)
 	defer tick.Stop()
 	for {
 		select {
 		case <-inst.done:
-			return nil, &LoadError{Model: spec.ID, Cause: fmt.Errorf("exited during load: %v", inst.Err()), tail: tail.String(), Summary: tail.Summary()}
+			return nil, loadError(fmt.Errorf("exited during load: %v", inst.Err()))
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return abort(&LoadError{Model: spec.ID, Cause: runtime.ErrLoadTimeout, tail: tail.String(), Summary: tail.Summary()})
+				return abort(loadError(runtime.ErrLoadTimeout))
 			}
 			return abort(ctx.Err())
 		case <-tick.C:
 			if ownsListener(inst.PID(), port) && inst.Health(ctx) == nil {
 				if tail.OOMs() > 0 {
-					return abort(&LoadError{Model: spec.ID, Cause: errWarmupOOM, tail: tail.String(), Summary: tail.Summary()})
+					return abort(loadError(errWarmupOOM))
 				}
 				if !spec.Unchanged() {
 					return abort(errors.New("launch files changed during start"))
@@ -316,7 +320,9 @@ func (e *LoadError) Unwrap() error { return e.Cause }
 func (e *LoadError) Tail() string { return e.tail }
 
 // OOM reports whether the output indicates the device ran out of memory.
-func (e *LoadError) OOM() bool { return looksLikeOOM(e.Summary) || looksLikeOOM(e.tail) }
+func (e *LoadError) OOM() bool {
+	return errors.Is(e.Cause, errWarmupOOM) || looksLikeOOM(e.Summary) || looksLikeOOM(e.tail)
+}
 
 // looksLikeOOM recognizes runtime allocation failures.
 func looksLikeOOM(s string) bool {
@@ -429,11 +435,12 @@ func (i *Instance) Stop(ctx context.Context) error {
 
 // tail keeps the last n lines of the child's output for error messages.
 type tail struct {
-	mu    sync.Mutex
-	n     int
-	lines []string
-	buf   []byte
-	ooms  int // out-of-memory lines seen, over the whole output
+	mu       sync.Mutex
+	n        int
+	lines    []string
+	buf      []byte
+	firstOOM string // retained even when the diagnostic tail rolls over
+	ooms     int    // out-of-memory lines seen, over the whole output
 }
 
 func newTail(n int) *tail { return &tail{n: n} }
@@ -461,8 +468,21 @@ func (t *tail) Write(p []byte) (int, error) {
 	return n, nil
 }
 
+// A crashing process may exit without a final newline.
+func (t *tail) finish() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.buf) > 0 {
+		t.push(string(t.buf))
+		t.buf = nil
+	}
+}
+
 func (t *tail) push(line string) {
 	if looksLikeOOM(line) {
+		if t.ooms == 0 {
+			t.firstOOM = line
+		}
 		t.ooms++
 	}
 	t.lines = append(t.lines, line)
@@ -485,6 +505,9 @@ func (t *tail) Summary() string {
 	lines := append([]string(nil), t.lines...)
 	if len(t.buf) > 0 {
 		lines = append(lines, string(t.buf))
+	}
+	if t.firstOOM != "" {
+		lines = append([]string{t.firstOOM}, lines...)
 	}
 	for _, raw := range lines {
 		if looksLikeOOM(raw) {

@@ -21,13 +21,17 @@ func (s *Scheduler) fresh() bool {
 
 func (s *Scheduler) onSnapshot(e evSnapshot) {
 	s.polling = false
+	now := s.now()
+	for _, ent := range s.res.All() {
+		s.checkOOM(ent, now)
+	}
 	if e.generation != s.generation {
 		if !s.shuttingDown {
 			s.pollGPU()
 		}
 		return
 	}
-	mismatch := s.snapOK && (s.gpuName != e.snap.Name || s.snap.TotalMB != e.snap.TotalMB || e.snap.At.Before(s.snap.At))
+	mismatch := s.snapOK && (s.gpuName != e.snap.Name || s.snap.DeviceID != e.snap.DeviceID || s.snap.TotalMB != e.snap.TotalMB || e.snap.At.Before(s.snap.At))
 	if e.err != nil || mismatch || !e.snap.Consistent() || !e.snap.Fresh(s.cfg.GPU.PollInterval) {
 		s.snapFailures++
 		if s.snapFailures == 1 {
@@ -41,8 +45,12 @@ func (s *Scheduler) onSnapshot(e evSnapshot) {
 	s.procNames = e.names
 	if !s.snapOK {
 		s.gpuName = e.snap.Name
+		identity := s.gpuName
+		if e.snap.DeviceID != "" {
+			identity += "\x00" + e.snap.DeviceID
+		}
 		for id, sp := range s.specs {
-			s.profileKeys[id] = sp.ProfileKey(s.binaryIDs[sp.Runtime], s.gpuName)
+			s.profileKeys[id] = sp.ProfileKey(s.binaryIDs[sp.Runtime], identity)
 		}
 	}
 	s.snapOK = true
@@ -65,12 +73,15 @@ func (s *Scheduler) onSnapshot(e evSnapshot) {
 		peak, _ := s.store.Get(s.profileKey(ent.Spec))
 		if !ent.Measured || mb > peak.VRAMMB {
 			s.updateProfile(ent.Spec, func(p *model.Profile) { p.ObserveVRAM(mb) })
-			ent.VRAMMB = max(s.floorMB(ent.Spec), mb)
+			charge := max(s.floorMB(ent.Spec), mb)
+			if ent.State != residency.Ready {
+				charge = max(charge, ent.VRAMMB)
+			}
+			ent.VRAMMB = charge
 			ent.Measured = true
 		}
 	}
 	s.externalMB = e.snap.UsedMB - ours
-	s.checkOOMs(s.now())
 	mb := func(v int) float64 { return float64(v) * 1024 * 1024 }
 	s.m.GPUVRAMUsedBytes.Set(mb(e.snap.UsedMB))
 	s.m.GPUVRAMTotalBytes.Set(mb(s.budgetMB()))

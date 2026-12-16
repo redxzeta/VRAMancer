@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"sort"
@@ -229,6 +231,7 @@ func (s *Server) chunked(w http.ResponseWriter, r *http.Request, req *inferenceR
 			body = req.chunkBody(lo, hi)
 		}
 		var out struct {
+			Error json.RawMessage `json:"error"`
 			Data  []embeddingItem `json:"data"`
 			Usage embeddingUsage  `json:"usage"`
 			Model string          `json:"model"`
@@ -239,7 +242,7 @@ func (s *Server) chunked(w http.ResponseWriter, r *http.Request, req *inferenceR
 		case err != nil:
 		case status/100 != 2:
 			err = &upstreamError{status: status}
-		case json.Unmarshal(raw, &out) != nil || !validEmbeddings(out.Data, hi-lo):
+		case json.Unmarshal(raw, &out) != nil || out.Error != nil || !validEmbeddings(out.Data, hi-lo):
 			err = errors.New("invalid embedding response")
 		default:
 			for i := range out.Data {
@@ -264,6 +267,10 @@ func (s *Server) chunked(w http.ResponseWriter, r *http.Request, req *inferenceR
 	for {
 		select {
 		case g := <-h.Grants():
+			if err := h.Err(); err != nil {
+				h.StepDone(g.Step, err, scheduler.Usage{})
+				continue
+			}
 			if !gotFirst {
 				gotFirst = true
 				queued = g.Queued
@@ -376,6 +383,10 @@ func waitGrant(w http.ResponseWriter, r *http.Request, req *inferenceRequest, h 
 	for {
 		select {
 		case g = <-h.Grants():
+			if err := h.Err(); err != nil {
+				h.StepDone(g.Step, err, scheduler.Usage{})
+				return scheduler.Grant{}, committed, err
+			}
 			return g, committed, nil
 		case <-h.Done():
 			if err := h.Err(); err != nil {
@@ -460,6 +471,16 @@ func (p *proxy) forward(ctx context.Context, w http.ResponseWriter, committed bo
 		return res
 	}
 	if stream {
+		media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if err != nil || media != "text/event-stream" {
+			res.err = errors.New("expected runtime event stream")
+			if committed {
+				writeSSEError(w, "upstream_error", "invalid runtime stream")
+			} else {
+				writeUpstreamError(w, res.err)
+			}
+			return res
+		}
 		if !committed {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-cache")
@@ -469,79 +490,68 @@ func (p *proxy) forward(ctx context.Context, w http.ResponseWriter, committed bo
 		return res
 	}
 	raw, err := readResponse(resp.Body, maxResponse)
-	if err != nil || !json.Valid(raw) {
+	var ok bool
+	res.usage, ok = completionUsage(raw)
+	if err != nil || !ok {
 		res.err = errors.New("invalid runtime response")
 		writeUpstreamError(w, res.err)
 		return res
 	}
-	res.usage = extractUsage(raw)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	_, res.err = w.Write(raw)
 	return res
 }
 
-// relay copies an SSE body flushing after every read so tokens reach the
-// client as soon as the runtime produces them. It also watches the stream
-// for the final chunk: llama-server attaches "timings" (and "usage" when
-// stream_options.include_usage is set) to it, which feeds the profile.
+// llama-server emits one JSON data line per SSE event. Validate before
+// forwarding so a runtime error cannot expose diagnostics to clients.
 func relay(w http.ResponseWriter, rc *http.ResponseController, body io.Reader) (scheduler.Usage, error) {
-	buf := make([]byte, 32<<10)
-	var last sseTail
-	for {
-		n, err := body.Read(buf)
-		if n > 0 {
-			last.observe(buf[:n])
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				return last.usage(), werr
-			}
-			if err := rc.Flush(); err != nil {
-				return last.usage(), err
-			}
-		}
-		if err == io.EOF {
-			return last.usage(), nil
-		}
-		if err != nil {
-			return last.usage(), err
-		}
-	}
-}
-
-// sseTail keeps the most recent complete "data:" payload that carries usage
-// or timings. It only looks at line boundaries, so it is cheap.
-type sseTail struct {
-	pending []byte
-	found   []byte
-}
-
-func (t *sseTail) observe(p []byte) {
-	t.pending = append(t.pending, p...)
-	for {
-		i := bytes.IndexByte(t.pending, '\n')
-		if i < 0 {
-			break
-		}
-		line := bytes.TrimRight(t.pending[:i], "\r")
-		t.pending = t.pending[i+1:]
-		if !bytes.HasPrefix(line, []byte("data:")) {
+	var usage scheduler.Usage
+	sawChunk := false
+	sc := bufio.NewScanner(body)
+	sc.Buffer(make([]byte, 32<<10), 1<<20)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
 			continue
 		}
-		payload := bytes.TrimSpace(line[5:])
-		if bytes.Contains(payload, []byte(`"timings"`)) || bytes.Contains(payload, []byte(`"usage"`)) {
-			t.found = append(t.found[:0], payload...)
+		if line[0] == ':' {
+			if err := comment(w, ": keep-alive\n\n"); err != nil {
+				return usage, err
+			}
+			continue
+		}
+		data, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok || bytes.IndexByte(data, '\r') >= 0 {
+			break
+		}
+		data = bytes.TrimSpace(data)
+		if bytes.Equal(data, []byte("[DONE]")) {
+			if !sawChunk {
+				break
+			}
+			return usage, comment(w, "data: [DONE]\n\n")
+		}
+		u, ok := completionUsage(data)
+		if !ok {
+			break
+		}
+		sawChunk = true
+		if u != (scheduler.Usage{}) {
+			usage = u
+		}
+		if _, err := w.Write(line); err != nil {
+			return usage, err
+		}
+		if _, err := io.WriteString(w, "\n\n"); err != nil {
+			return usage, err
+		}
+		if err := rc.Flush(); err != nil {
+			return usage, err
 		}
 	}
-	if len(t.pending) > 1<<20 {
-		t.pending = t.pending[len(t.pending)-1<<20:] // never grow without bound
-	}
-}
-
-func (t *sseTail) usage() scheduler.Usage {
-	if len(t.found) == 0 {
-		return scheduler.Usage{}
-	}
-	return extractUsage(t.found)
+	writeSSEError(w, "upstream_error", "invalid or interrupted runtime stream")
+	return usage, errors.New("invalid or interrupted runtime stream")
 }
 
 // call performs a request and returns status and body (chunked embeddings).
@@ -556,10 +566,12 @@ func (p *proxy) call(ctx context.Context, addr, path string, body []byte, limit 
 	return resp.StatusCode, raw, err
 }
 
-// extractUsage pulls token counts and llama.cpp timings out of a response.
-func extractUsage(raw []byte) scheduler.Usage {
+// Require a completion envelope even on HTTP 200.
+func completionUsage(raw []byte) (scheduler.Usage, bool) {
 	var v struct {
-		Usage struct {
+		Choices []struct{}      `json:"choices"`
+		Error   json.RawMessage `json:"error"`
+		Usage   struct {
 			PromptTokens     int `json:"prompt_tokens"`
 			CompletionTokens int `json:"completion_tokens"`
 		} `json:"usage"`
@@ -568,15 +580,15 @@ func extractUsage(raw []byte) scheduler.Usage {
 			PredictedPerSecond float64 `json:"predicted_per_second"`
 		} `json:"timings"`
 	}
-	if json.Unmarshal(raw, &v) != nil {
-		return scheduler.Usage{}
+	if json.Unmarshal(raw, &v) != nil || v.Error != nil || v.Choices == nil {
+		return scheduler.Usage{}, false
 	}
 	return scheduler.Usage{
 		PromptTokens:     v.Usage.PromptTokens,
 		CompletionTokens: v.Usage.CompletionTokens,
 		PromptTPS:        v.Timings.PromptPerSecond,
 		GenTPS:           v.Timings.PredictedPerSecond,
-	}
+	}, true
 }
 
 // upstreamError carries a non-2xx runtime response.

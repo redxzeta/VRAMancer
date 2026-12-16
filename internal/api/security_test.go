@@ -352,3 +352,40 @@ func TestEmbeddingFailureCancelsSibling(t *testing.T) {
 		t.Fatal("leaked slots", state)
 	}
 }
+
+func TestMalformedRuntimeSuccess(t *testing.T) {
+	const sse = "text/event-stream"
+	for _, tc := range []struct {
+		name, media, body string
+		stream, committed bool
+	}{
+		{"json error", "application/json", `{"error":{"message":"private"}}`, false, false},
+		{"wrong type", "application/json", "private", true, false},
+		{"wrong type after queue", "application/json", "private", true, true},
+		{"stream error", sse, "data: {\"error\":\"private\"}\n\ndata: [DONE]\n\n", true, false},
+		{"empty", sse, "data: [DONE]\n\n", true, false},
+		{"truncated", sse, "data: {\"choices\":[]}\n\n", true, false},
+		{"oversized", sse, "data: " + strings.Repeat("x", 1<<20) + "\n\n", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newProxy()
+			p.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				r.Body.Close()
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {tc.media}}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			w := httptest.NewRecorder()
+			res := p.forward(t.Context(), w, tc.committed, "127.0.0.1:1", "/v1/chat/completions", []byte("{}"), tc.stream)
+			out := w.Body.String()
+			if res.err == nil || strings.Contains(out, "private") || !strings.Contains(out, "upstream_error") {
+				t.Fatal("invalid runtime reply was not rejected and sanitized")
+			}
+			if tc.committed || tc.media == sse {
+				if strings.Count(out, "[DONE]") != 1 {
+					t.Fatal("expected one terminal event")
+				}
+			} else if w.Code != 502 {
+				t.Fatal(w.Code)
+			}
+		})
+	}
+}

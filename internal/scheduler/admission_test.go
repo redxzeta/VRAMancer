@@ -250,3 +250,44 @@ func BenchmarkAuditBlocked(b *testing.B) {
 		})
 	}
 }
+
+func TestOOMExitBetweenPolls(t *testing.T) {
+	s := fixtureScheduler(t)
+	sp := s.specs["chat"]
+	inst, err := s.runtimes["sim"].Load(t.Context(), sp, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := inst.(*rs.Instance)
+	s.res.Add(&residency.Entry{ID: sp.ID, Spec: sp, State: residency.Ready, Instance: i})
+	i.ReportOOM(1)
+	i.Kill()
+	<-i.Done()
+	s.onDied(evDied{id: sp.ID, inst: i})
+	if s.loadHold(job.Interactive, s.now()) == "" || len(s.breakers[sp.ID].failures) != 1 {
+		t.Fatal("expected cooldown and one failure for OOM crash")
+	}
+}
+
+func TestQuarantineKeepsColdReservation(t *testing.T) {
+	s := fixtureScheduler(t)
+	sp := s.specs["chat"]
+	inst := &failedStop{done: make(chan struct{})}
+	charge := s.needMB(sp)
+	s.res.Add(&residency.Entry{ID: sp.ID, Spec: sp, Instance: inst, State: residency.Quarantined, VRAMMB: charge})
+	s.gpu.(*sim.Monitor).Attach(inst.PID(), 4000)
+	if err := s.snapshotSync(t.Context()); err != nil || s.committedMB() != charge {
+		t.Fatal(err, s.committedMB(), charge)
+	}
+	h, err := s.Submit(job.NewFamily("family", t.Context(), job.Interactive, job.Chat, "family", []string{sp.ID}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.handle(<-s.events)
+	s.schedule()
+	if !errors.Is(h.Err(), ErrInstanceFailed) {
+		t.Fatal("quarantined family should fail immediately", h.Err())
+	}
+	close(inst.done)
+	s.onDied(evDied{id: sp.ID, inst: inst})
+}

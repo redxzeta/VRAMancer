@@ -31,6 +31,8 @@ func (a admission) String() string {
 func (s *Scheduler) admissionOf(id string, c job.Class, overdue bool, now time.Time) admission {
 	if ent, ok := s.res.Get(id); ok {
 		switch {
+		case ent.State == residency.Ready && ent.Measured && s.committedMB() > s.budgetMB() && ent.VRAMMB > s.capacityMB(ent.Spec):
+			return admNone
 		case ent.State == residency.Loading:
 			return admLoading
 		case ent.State != residency.Ready:
@@ -68,15 +70,24 @@ func (s *Scheduler) admissionOf(id string, c job.Class, overdue bool, now time.T
 func (s *Scheduler) pickVariant(js *jobState, now time.Time) bool {
 	c := js.job.Class
 	var usable []string
+	quarantined := false
 	adm := map[string]admission{}
 	for _, id := range js.job.Variants {
 		if _, off := s.disabled[id]; off {
+			continue
+		}
+		if ent, ok := s.res.Get(id); ok && ent.State == residency.Quarantined {
+			quarantined = true
 			continue
 		}
 		usable = append(usable, id)
 		adm[id] = s.admissionOf(id, c, s.batchOverdue(js, now), now)
 	}
 	if len(usable) == 0 {
+		if quarantined {
+			s.fail(js, ErrInstanceFailed, "quarantined")
+			return false
+		}
 		s.fail(js, fmt.Errorf("%w: every variant of %s is disabled", ErrModelDisabled, js.job.Family), "disabled")
 		return false
 	}

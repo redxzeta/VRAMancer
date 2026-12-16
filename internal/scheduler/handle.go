@@ -75,7 +75,7 @@ func (h *Handle) Grants() <-chan Grant { return h.grants }
 // timed out, cancelled).
 func (h *Handle) Done() <-chan struct{} { return h.done }
 
-// Err is valid after Done is closed. nil means every step completed.
+// Err reports any terminal failure so far. A nil result means success only after Done closes.
 func (h *Handle) Err() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()

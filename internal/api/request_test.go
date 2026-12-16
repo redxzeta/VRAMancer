@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -243,17 +244,16 @@ func TestParseJSONMediaType(t *testing.T) {
 }
 
 func TestExtractUsage(t *testing.T) {
-	u := extractUsage([]byte(`{"usage":{"prompt_tokens":12,"completion_tokens":34},"timings":{"prompt_per_second":150.5,"predicted_per_second":22.1}}`))
-	if u.PromptTokens != 12 || u.CompletionTokens != 34 || u.PromptTPS != 150.5 || u.GenTPS != 22.1 {
+	u, ok := completionUsage([]byte(`{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":34},"timings":{"prompt_per_second":150.5,"predicted_per_second":22.1}}`))
+	if !ok || u.PromptTokens != 12 || u.CompletionTokens != 34 || u.PromptTPS != 150.5 || u.GenTPS != 22.1 {
 		t.Errorf("usage = %+v", u)
 	}
-	if u := extractUsage([]byte(`garbage`)); u != (scheduler.Usage{}) {
+	if u, ok := completionUsage([]byte(`garbage`)); ok || u != (scheduler.Usage{}) {
 		t.Errorf("garbage should yield zero usage, got %+v", u)
 	}
 }
 
-func TestSSETailFindsFinalChunkAcrossReads(t *testing.T) {
-	var tl sseTail
+func TestStreamUsageAcrossReads(t *testing.T) {
 	// Split awkwardly across reads, CRLF line endings, a non-final chunk with
 	// no timings, then the llama-server-style final chunk, then [DONE].
 	parts := []string{
@@ -261,17 +261,14 @@ func TestSSETailFindsFinalChunkAcrossReads(t *testing.T) {
 		"ings\":{\"prompt_per_second\":200.5,\"predicted_per_second\":31.25},\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":17}}\r\n",
 		"\r\ndata: [DONE]\n\n",
 	}
-	for _, p := range parts {
-		tl.observe([]byte(p))
+	w := httptest.NewRecorder()
+	r := io.MultiReader(strings.NewReader(parts[0]), strings.NewReader(parts[1]), strings.NewReader(parts[2]))
+	u, err := relay(w, http.NewResponseController(w), r)
+	if err != nil || strings.Count(w.Body.String(), "[DONE]") != 1 {
+		t.Fatal(err, w.Body)
 	}
-	u := tl.usage()
 	if u.PromptTokens != 9 || u.CompletionTokens != 17 || u.PromptTPS != 200.5 || u.GenTPS != 31.25 {
 		t.Errorf("usage = %+v", u)
-	}
-	var empty sseTail
-	empty.observe([]byte("data: {\"choices\":[]}\n\ndata: [DONE]\n\n"))
-	if empty.usage() != (scheduler.Usage{}) {
-		t.Error("stream without timings should yield zero usage")
 	}
 }
 

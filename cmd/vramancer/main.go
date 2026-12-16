@@ -146,7 +146,10 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	mon, runtimes := buildBackends(cfg, registry)
+	mon, runtimes, err := buildBackends(cfg, registry)
+	if err != nil {
+		return err
+	}
 	m := metrics.New()
 	sched, err := scheduler.New(cfg, runtimes, mon, store, m, scheduler.Options{})
 	if err != nil {
@@ -217,7 +220,10 @@ func cmdCheck(args []string) error {
 	if err := model.Prepare(specs); err != nil {
 		return err
 	}
-	mon, _ := buildBackends(cfg, nil)
+	mon, _, err := buildBackends(cfg, nil)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	snap, err := mon.Snapshot(ctx)

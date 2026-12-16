@@ -56,7 +56,7 @@ To stop the demo in the same shell, run `kill -TERM "$demo_pid" && wait "$demo_p
 - The service allows 64 concurrent inference requests, 32 MiB per request and 64 MiB of admitted request bodies in total. Unknown lengths reserve 32 MiB. These are wire sizes. Decoded data, responses and runtime processes use additional memory.
 - Embeddings allow 1,024 top-level input elements and 64 chunks, normally 32 items each. Flat token arrays stay together. The proxy checks response count and indices before returning results in input order. Buffered responses are limited to 16 MiB, divided across embedding chunks.
 - Overload returns HTTP 429. A queue timeout, impossible fit or disabled model returns 503. The proxy makes one upstream POST attempt per step. Verify the outcome before retrying a disconnected request.
-- Streams use server-sent events. Queued streams start sending comments after five seconds. Once headers are committed, queue failures are reported in the stream. Active streams have no overall time limit. Runtime headers and idle reads have a five-minute limit and writes have a 30-second deadline.
+- Streams use llama.cpp’s single-line server-sent events (up to 1 MiB per line). A missing `[DONE]` marker or a runtime error produces a sanitized failure. Queued streams start sending comments after five seconds. Once headers are committed, queue failures are reported in the stream. Active streams have no overall time limit. Runtime headers and idle reads have a five-minute limit and writes have a 30-second deadline.
 
 ## Configure NVIDIA inference
 
@@ -78,6 +78,8 @@ models:
     ctx: 8192
     parallel: 2
 ```
+
+The number in `nvidia:0` is an `nvidia-smi` index. VRAMancer resolves it to one full GPU UUID at startup and uses that UUID for monitoring, CUDA visibility and profile selection. Recheck the index after hardware changes or a reboot.
 
 `ctx` is the total context pool shared across `parallel` slots. Use a dedicated model with `capabilities: [embedding]` for embeddings. Set `preload: true` to warm a model on startup or `pinned: true` to also protect it from normal eviction. Runtime `default_args` precede model `args`. Only supported controls for GPU layers, CPU experts, KV types, flash attention, threads, Jinja and mmap are accepted. The daemon controls binding, model paths and slot counts.
 

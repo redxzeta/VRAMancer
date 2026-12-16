@@ -156,6 +156,11 @@ func reap(e RegistryEntry) error {
 	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	for _, sig := range []unix.Signal{unix.SIGTERM, unix.SIGKILL} {
 		if !e.matches() {
+			// A zombie has no executable to inspect. Only a readable pidfd
+			// proves it exited without needing to signal an unknown process.
+			if n, err := unix.Poll(poll, 0); err == nil && n > 0 && poll[0].Revents&unix.POLLIN != 0 {
+				return nil
+			}
 			return fmt.Errorf("cannot verify recorded child %d, manual reconciliation required", e.PID)
 		}
 		if err := unix.PidfdSendSignal(fd, sig, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {

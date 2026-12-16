@@ -27,18 +27,26 @@ func (s *Scheduler) holdOOM(e *residency.Entry, now time.Time, n int) {
 	s.event(EvOOM, e.ID, fmt.Sprintf("%d errors, cold starts paused", n))
 }
 
-func (s *Scheduler) checkOOMs(now time.Time) {
-	for _, e := range s.res.All() {
-		rep, ok := e.Instance.(runtime.OOMReporter)
-		if !ok || e.State != residency.Ready {
-			continue
-		}
-		n := rep.OOMs()
-		if d := n - s.ooms[e.Instance]; d > 0 {
-			s.holdOOM(e, now, d)
-			s.recordFailure(e.ID, "device out of memory")
-			s.evict(e, "device out of memory")
-		}
-		s.ooms[e.Instance] = n
+// Inspect the cumulative count on exit too. A runtime can fail and exit
+// entirely between two GPU polls.
+func (s *Scheduler) observeOOM(e *residency.Entry, now time.Time) bool {
+	rep, ok := e.Instance.(runtime.OOMReporter)
+	if !ok {
+		return false
+	}
+	n := rep.OOMs()
+	delta := n - s.ooms[e.Instance]
+	if delta <= 0 {
+		return false
+	}
+	s.ooms[e.Instance] = n
+	s.holdOOM(e, now, delta)
+	return true
+}
+
+func (s *Scheduler) checkOOM(e *residency.Entry, now time.Time) {
+	if e.State == residency.Ready && s.observeOOM(e, now) {
+		s.recordFailure(e.ID, "device out of memory")
+		s.evict(e, "device out of memory")
 	}
 }

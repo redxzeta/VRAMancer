@@ -138,6 +138,7 @@ func (s *Scheduler) onStepDone(e evStepDone) {
 		if ent.Running > 0 {
 			ent.Running--
 		}
+		s.checkOOM(ent, now)
 		if ent.State == residency.Draining && ent.Running == 0 {
 			s.stopEntry(ent, "evicted")
 		}
@@ -286,7 +287,9 @@ func (s *Scheduler) onLoaded(e evLoaded) {
 		var oom runtime.OOMError
 		if errors.As(e.err, &oom) && oom.OOM() {
 			outcome = "oom"
-			s.holdOOM(ent, now, 1)
+			if !s.observeOOM(ent, now) {
+				s.holdOOM(ent, now, 1)
+			}
 		}
 		s.event(EvLoadFail, e.id, outcome)
 		s.log.Error("model load failed", "model", e.id, "reason", outcome, "took", dur)
@@ -330,6 +333,8 @@ func (s *Scheduler) onDied(e evDied) {
 		s.onStopped(evStopped{id: e.id, inst: e.inst, reason: "verified exit"})
 		return
 	}
+	alreadyCounted := s.ooms[e.inst] > 0
+	s.observeOOM(ent, s.now())
 	delete(s.ooms, e.inst)
 	s.res.Remove(e.id)
 	s.ports.Release(ent.Port)
@@ -339,7 +344,9 @@ func (s *Scheduler) onDied(e evDied) {
 	detail := "process exited"
 	s.event(EvCrash, e.id, detail)
 	s.log.Error("model instance died", "model", e.id, "detail", detail)
-	s.recordFailure(e.id, "crash: "+detail)
+	if !alreadyCounted {
+		s.recordFailure(e.id, "crash: "+detail)
+	}
 	s.retryPreloadAfterFailure(ent.Spec, s.now())
 	// Steps in flight on this instance will fail on their own; make the
 	// outcome explicit so the API layer can stop waiting for other steps.
@@ -365,6 +372,7 @@ func (s *Scheduler) onStopped(e evStopped) {
 		s.quarantine(ent)
 		return
 	}
+	s.observeOOM(ent, s.now())
 	delete(s.ooms, e.inst)
 	s.res.Remove(e.id)
 	s.ports.Release(ent.Port)

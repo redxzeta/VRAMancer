@@ -2,7 +2,6 @@ package main
 
 import (
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/redxzeta/VRAMancer/internal/config"
@@ -14,15 +13,20 @@ import (
 	rtsim "github.com/redxzeta/VRAMancer/internal/runtime/simulation"
 )
 
-func buildBackends(cfg *config.Config, reg *llamacpp.Registry) (gpu.Monitor, map[string]runtime.Runtime) {
+func buildBackends(cfg *config.Config, reg *llamacpp.Registry) (gpu.Monitor, map[string]runtime.Runtime, error) {
 	var mon gpu.Monitor
+	var deviceID string
 	var sim *gpusim.Monitor
 	if cfg.GPU.Device == "simulation" {
 		sim = gpusim.New("Simulated GPU", cfg.GPU.SimulatedTotalMB)
 		mon = sim
 	} else {
-		index, _ := strconv.Atoi(strings.TrimPrefix(cfg.GPU.Device, "nvidia:"))
-		mon = nvidia.New(index)
+		device, err := nvidia.New(strings.TrimPrefix(cfg.GPU.Device, "nvidia:"))
+		if err != nil {
+			return nil, nil, err
+		}
+		mon = device
+		deviceID = device.UUID()
 	}
 	runtimes := map[string]runtime.Runtime{}
 	for name, rc := range cfg.Runtimes {
@@ -34,9 +38,9 @@ func buildBackends(cfg *config.Config, reg *llamacpp.Registry) (gpu.Monitor, map
 		} else {
 			rt := llamacpp.New(rc, filepath.Join(cfg.StateDir, "logs"))
 			rt.Registry = reg
-			rt.Env = []string{"CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES=" + strings.TrimPrefix(cfg.GPU.Device, "nvidia:")}
+			rt.Env = []string{"CUDA_VISIBLE_DEVICES=" + deviceID}
 			runtimes[name] = rt
 		}
 	}
-	return mon, runtimes
+	return mon, runtimes, nil
 }

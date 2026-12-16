@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -105,5 +106,24 @@ func TestExternalPressurePausesAndResumesResidentWork(t *testing.T) {
 	}
 	if len(h.events(EvEvict)) != 0 || h.loadsOf("a") != 1 || h.loadsOf("b") != 1 {
 		t.Fatal(h.dump())
+	}
+}
+
+func TestPeakGrowthWhileResident(t *testing.T) {
+	h := newHarness(t, 16000, pmA+pmB)
+	h.run(job.Interactive, "a")
+	h.run(job.Interactive, "b")
+	pid := h.resident("a").PID
+	h.gpu.Attach(pid, 12800) // two resident models now exceed the 15488 MiB budget
+	h.eventually(func(st State) bool { return st.GPU.Ownership == "over budget" }, "peak growth")
+	h.run(job.Interactive, "a")
+	if h.resident("b") != nil || h.loadsOf("a") != 1 {
+		t.Fatal(h.dump())
+	}
+	h.gpu.Attach(pid, 15800)
+	h.eventually(func(st State) bool { return st.GPU.Ownership == "over budget" }, "single model over budget")
+	j := h.submit(job.Interactive, "a", 1)
+	if err := h.finish(j, wait); !errors.Is(err, ErrModelTooLarge) {
+		t.Fatal(err)
 	}
 }
