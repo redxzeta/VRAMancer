@@ -123,7 +123,7 @@ func TestPeakGrowthWhileResident(t *testing.T) {
 	h.gpu.Attach(pid, 12800) // two resident models now exceed the 15488 MiB budget
 	h.eventually(func(st State) bool { return st.GPU.Ownership == "over budget" }, "peak growth")
 	h.run(job.Interactive, "a")
-	if h.resident("b") != nil || h.loadsOf("a") != 1 {
+	if r := h.resident("a"); r.EstimateMB != 3000 || r.PeakMB != 12800 || h.resident("b") != nil || h.loadsOf("a") != 1 {
 		t.Fatal(h.dump())
 	}
 	h.gpu.Attach(pid, 15800)

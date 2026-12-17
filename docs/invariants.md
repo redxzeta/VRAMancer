@@ -13,6 +13,7 @@ These are the rules to preserve when changing the [request and model lifecycles]
 | GPU-05 | Honor the larger estimate or trusted peak. A low sample cannot erase earlier demand. Invalidate profiles when launch identity changes. | [Profiles](../internal/model/profile.go), [spec](../internal/model/spec.go) | `TestPeakGrowthWhileResident`, `TestAdmissionInvalidatesStaleProfile` |
 | GPU-06 | Keep the reservation through unverified termination. A failed stop may leave the allocation live. | [Lifecycle](../internal/scheduler/loop.go) | `TestQuarantineKeepsColdReservation` |
 | GPU-07 | Pause cold starts on OOM, even if the child exits between polls. Avoid a restart loop. | [Pressure](../internal/scheduler/pressure.go) | `TestOOMExitBetweenPolls`, `TestOOMTargetsReporter` |
+| GPU-08 | Keep accepted admin loads through eviction and reconciliation. Reject impossible loads before eviction. Missing pins degrade health. | [Preloads](../internal/scheduler/preload.go), [state](../internal/scheduler/plan.go) | `TestAdminEvictionRetainsLoad`, `TestPreloadWaitingAndPermanentFailureLogOnce` |
 
 ## Processes and jobs
 

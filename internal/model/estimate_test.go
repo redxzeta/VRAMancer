@@ -246,8 +246,14 @@ func TestEstimateFallbacks(t *testing.T) {
 		t.Errorf("unreadable header must fail closed: %+v", e)
 	}
 	e = EstimateVRAM(&Spec{RuntimeType: "llamacpp", Path: filepath.Join(dir, "missing.gguf"), Ctx: 4096, Parallel: 1})
-	if e.TotalMB != 0 {
-		t.Errorf("missing file should estimate 0, got %d", e.TotalMB)
+	if e.Method != "unknown" || !strings.HasPrefix(e.String(), "unknown") || strings.Contains(e.String(), "0 MB") {
+		t.Errorf("missing file shown as valid: %s", e)
+	}
+	var w gguftest.Writer
+	w.String("general.type", "adapter")
+	adapter := &Spec{ID: "adapter", Path: w.WriteFile(t, dir, "adapter.gguf"), Ctx: 4096, Parallel: 1}
+	if err := Prepare(map[string]*Spec{"adapter": adapter}); err == nil || !strings.Contains(err.Error(), "general.type") {
+		t.Errorf("adapter as main model: %v", err)
 	}
 	e = EstimateVRAM(&Spec{RuntimeType: "simulation", SimulatedVRAMMB: 777})
 	if e.TotalMB != 777 || e.Method != "simulation" {

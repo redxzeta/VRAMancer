@@ -9,23 +9,35 @@ import (
 // `vramancer status`. It is a snapshot built inside the scheduler loop, so it
 // is always internally consistent.
 type State struct {
-	Healthy  bool            `json:"healthy"`
-	Now      time.Time       `json:"now"`
-	Mode     string          `json:"mode"` // interactive | idle
-	GPU      GPUState        `json:"gpu"`
-	Resident []ResidentModel `json:"resident"`
-	Running  []JobState      `json:"running"`
-	Queued   []JobState      `json:"queued"`
-	Disabled []string        `json:"disabled_models"`
-	Events   []Event         `json:"recent_events"`
+	PendingLoads []PendingLoad   `json:"pending_loads,omitempty"`
+	Healthy      bool            `json:"healthy"`
+	Now          time.Time       `json:"now"`
+	Mode         string          `json:"mode"` // interactive | idle
+	GPU          GPUState        `json:"gpu"`
+	Resident     []ResidentModel `json:"resident"`
+	Running      []JobState      `json:"running"`
+	Queued       []JobState      `json:"queued"`
+	Disabled     []string        `json:"disabled_models"`
+	Events       []Event         `json:"recent_events"`
+}
+
+// PendingLoad describes an unfulfilled preload or admin load. Capacity
+// excludes transient external demand. Fit numbers are absent until the first sample.
+type PendingLoad struct {
+	ID         string `json:"id"`
+	Pinned     bool   `json:"pinned"`
+	Status     string `json:"status"`
+	NeedMB     int    `json:"need_mb,omitempty"`
+	CapacityMB *int   `json:"capacity_mb,omitempty"`
 }
 
 // GPUState summarises the device and the scheduler's view of its memory.
 type GPUState struct {
 	Name        string    `json:"name"`
 	TotalMB     int       `json:"total_mb"`
-	BudgetMB    int       `json:"budget_mb"`    // min(total, limit) - headroom
-	UsedMB      int       `json:"used_mb"`      // measured, all processes
+	BudgetMB    int       `json:"budget_mb"` // min(total, limit) - headroom
+	UsedMB      int       `json:"used_mb"`   // measured, all processes
+	ReservedMB  int       `json:"reserved_mb"`
 	CommittedMB int       `json:"committed_mb"` // reservations + resident footprints + external
 	AvailableMB int       `json:"available_mb"` // budget - committed
 	ExternalMB  int       `json:"external_mb"`  // used by processes VRAMancer does not manage
@@ -66,6 +78,8 @@ type ResidentModel struct {
 	State           string    `json:"state"` // loading | ready | draining | stopping | quarantined
 	Tier            string    `json:"tier"`  // pinned | hot | cold
 	VRAMMB          int       `json:"vram_mb"`
+	EstimateMB      int       `json:"estimate_mb"`
+	PeakMB          int       `json:"peak_mb,omitempty"`
 	Measured        bool      `json:"measured"` // false while VRAMMB is an estimate/reservation
 	Slots           int       `json:"slots"`
 	BusySlots       int       `json:"busy_slots"`

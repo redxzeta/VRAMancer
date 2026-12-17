@@ -12,27 +12,18 @@ type queue struct {
 }
 
 func newQueue() *queue {
-	q := &queue{byClass: map[job.Class][]*jobState{}}
-	for _, c := range job.Classes {
-		q.byClass[c] = nil
-	}
-	return q
+	return &queue{byClass: map[job.Class][]*jobState{}}
 }
 
 func (q *queue) push(js *jobState) {
 	q.byClass[js.job.Class] = append(q.byClass[js.job.Class], js)
 }
 
-// remove deletes js from its class queue; returns false if absent.
-func (q *queue) remove(js *jobState) bool {
-	list := q.byClass[js.job.Class]
-	for i, x := range list {
-		if x == js {
-			q.byClass[js.job.Class] = slices.Delete(list, i, i+1)
-			return true
-		}
+func (q *queue) remove(js *jobState) {
+	c := js.job.Class
+	if i := slices.Index(q.byClass[c], js); i >= 0 {
+		q.byClass[c] = slices.Delete(q.byClass[c], i, i+1)
 	}
-	return false
 }
 
 // list returns the waiting jobs of class c in FIFO order (shared slice; do

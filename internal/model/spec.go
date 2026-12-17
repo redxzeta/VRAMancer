@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -29,7 +30,6 @@ type Spec struct {
 	Ctx          int
 	Parallel     int
 	Args         []string
-	Aliases      []string
 
 	// DefaultArgs are the runtime's arguments applied before Args. The
 	// adapter applies them; keep a copy here for profile identity.
@@ -39,7 +39,7 @@ type Spec struct {
 	Preload bool
 
 	binary, artifacts string
-	estimate          Estimate
+	estimateMB        int
 
 	// Simulation knobs.
 	SimulatedVRAMMB int
@@ -56,12 +56,11 @@ func FromConfig(cfg *config.Config) map[string]*Spec {
 			RuntimeType:     cfg.Runtimes[m.Runtime].Type,
 			Path:            m.Path,
 			MMProj:          m.MMProj,
-			Capabilities:    append([]string(nil), m.Capabilities...),
+			Capabilities:    slices.Clone(m.Capabilities),
 			Ctx:             m.Ctx,
 			Parallel:        m.Parallel,
-			Args:            append([]string(nil), m.Args...),
-			DefaultArgs:     append([]string(nil), cfg.Runtimes[m.Runtime].DefaultArgs...),
-			Aliases:         append([]string(nil), m.Aliases...),
+			Args:            slices.Clone(m.Args),
+			DefaultArgs:     slices.Clone(cfg.Runtimes[m.Runtime].DefaultArgs),
 			Pinned:          m.Pinned,
 			Preload:         m.Preload,
 			binary:          cfg.Runtimes[m.Runtime].Binary,
@@ -75,19 +74,14 @@ func FromConfig(cfg *config.Config) map[string]*Spec {
 
 // HasCapability reports whether the model declares cap.
 func (s *Spec) HasCapability(cap string) bool {
-	for _, c := range s.Capabilities {
-		if c == cap {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(s.Capabilities, cap)
 }
 
 // ProfileKey identifies the (variant, runtime build, gpu) tuple a Profile
 // belongs to. runtimeID names the runtime build (scheduler.RuntimeID) so
 // that a different llama.cpp starts with fresh measurements; gpuName is the
 // device name reported by the monitor. Runtime defaults and model arguments
-// retain their exact argv order, including flag/value pairs and overrides.
+// retain their exact argv order, including flag/value pairs.
 func (s *Spec) ProfileKey(runtimeID, gpuName string) string {
 	path := s.Path
 	if path == "" { // simulated models have no file; identify them by id
@@ -107,17 +101,11 @@ func (s *Spec) ProfileKey(runtimeID, gpuName string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// EstimateVRAMMB is the pre-measurement admission size. See EstimateVRAM
-// for the breakdown.
-func (s *Spec) EstimateVRAMMB() int {
-	if s.estimate.Method != "" {
-		return s.estimate.TotalMB
-	}
-	return EstimateVRAM(s).TotalMB
-}
+// EstimateVRAMMB returns the size frozen by Prepare. Never read files in the planner.
+func (s *Spec) EstimateVRAMMB() int { return s.estimateMB }
 
 func (s *Spec) LaunchArgs() []string {
-	return append(append([]string(nil), s.DefaultArgs...), s.Args...)
+	return slices.Concat(s.DefaultArgs, s.Args)
 }
 
 // Detect replacement even if the size and mtime are preserved. Read only

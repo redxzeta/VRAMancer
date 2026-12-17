@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/redxzeta/VRAMancer/internal/gpu"
@@ -438,7 +437,13 @@ func (s *Scheduler) onAdmin(e evAdmin) error {
 		if err != nil {
 			return err
 		}
-		if status != "loading" && status != "ready" {
+		switch status {
+		case "evicting":
+			// The victim is already draining. Resume through normal admission
+			// after verified exit and a fresh sample.
+			s.queuePreload(e.model)
+		case "loading", "ready":
+		default:
 			return errors.New("load temporarily unavailable")
 		}
 		return nil
@@ -558,13 +563,4 @@ func (s *Scheduler) updateResidentGauge() {
 	}
 	s.m.ModelsResident.Set(float64(n))
 	s.m.GPUVRAMReserved.Set(float64(s.reservedMB()) * 1024 * 1024)
-}
-
-func sortedSpecIDs(specs map[string]*model.Spec) []string {
-	ids := make([]string, 0, len(specs))
-	for id := range specs {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	return ids
 }

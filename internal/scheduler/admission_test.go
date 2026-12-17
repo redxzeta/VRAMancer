@@ -114,13 +114,15 @@ func TestFailClosedAdmission(t *testing.T) {
 func TestExternalDuringColdLoad(t *testing.T) {
 	h := newHarness(t, 24576, strings.ReplaceAll(chat+chat2, "20ms", "150ms"))
 	a := h.submit(job.Interactive, "chat", 1)
-	h.eventually(func(st State) bool { return len(st.Resident) == 1 && st.Resident[0].State == "loading" }, "first load")
+	h.eventually(func(st State) bool {
+		return len(st.Resident) == 1 && st.Resident[0].State == "loading" && st.GPU.ReservedMB == 9512
+	}, "first load")
 	h.gpu.SetExternal(10000)
 	h.eventually(func(st State) bool { return st.GPU.ExternalMB == 10000 }, "external allocation immediately visible")
 	b := h.submit(job.Interactive, "chat2", 1)
 	g := h.grant(a, wait)
 	st := h.s.State()
-	if len(st.Resident) != 1 || st.GPU.CommittedMB != 19000 || st.GPU.BudgetMB != 24064 || h.loadsOf("chat2") != 0 {
+	if len(st.Resident) != 1 || st.GPU.ReservedMB != 0 || st.GPU.CommittedMB != 19000 || st.GPU.BudgetMB != 24064 || h.loadsOf("chat2") != 0 {
 		t.Fatal(h.dump())
 	}
 	b.Cancel()

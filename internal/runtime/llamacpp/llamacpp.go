@@ -121,9 +121,7 @@ func parseVersion(out string) string {
 // New creates a runtime from its config entry. logDir receives one bounded file per model.
 func New(rc config.Runtime, logDir string) *Runtime {
 	return &Runtime{
-
-		binary: rc.Binary,
-
+		binary:         rc.Binary,
 		loadTimeout:    rc.LoadTimeout,
 		logDir:         logDir,
 		HealthInterval: 200 * time.Millisecond,
@@ -142,7 +140,8 @@ func (r *Runtime) Args(spec *model.Spec, port int) []string {
 		"--alias", spec.ID,
 		"--no-webui",
 	}
-	if !hasFlag(spec.LaunchArgs(), "-ngl", "--gpu-layers", "--n-gpu-layers") {
+	extra := spec.LaunchArgs()
+	if !hasFlag(extra, "-ngl", "--gpu-layers", "--n-gpu-layers") {
 		args = append(args, "--n-gpu-layers", "999")
 	}
 	if spec.MMProj != "" {
@@ -155,8 +154,7 @@ func (r *Runtime) Args(spec *model.Spec, port int) []string {
 	if spec.HasCapability(config.CapEmbedding) && !spec.HasCapability(config.CapChat) && !spec.HasCapability(config.CapCompletion) {
 		args = append(args, "--embedding")
 	}
-	args = append(args, spec.LaunchArgs()...)
-	return args
+	return append(args, extra...)
 }
 
 func hasFlag(args []string, names ...string) bool {

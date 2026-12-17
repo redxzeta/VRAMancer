@@ -134,6 +134,7 @@ footer a { color: var(--dim); }
 			<thead><tr><th>Model</th><th>State</th><th>Tier</th><th style="text-align:right">Memory</th><th>Slots</th><th style="text-align:right">Loaded</th><th style="text-align:right">Load</th><th style="text-align:right">Last used</th><th style="text-align:right" title="What evicting it would cost now: reload seconds × recent demand. The cheapest allowed models go first.">Evict cost</th><th style="text-align:right">PID</th></tr></thead>
 			<tbody id="models"></tbody>
 		</table>
+		<div id="pending"></div>
 		<div class="disabled" id="disabled" hidden></div>
 	</section>
 
@@ -260,6 +261,7 @@ function renderMemory(st) {
 		`available <b>${gb(g.available_mb)} GiB</b>`,
 		`measured in use <b>${gb(g.used_mb)} GiB</b> of ${gb(g.total_mb)}`,
 	];
+	if (g.reserved_mb > 0) stats.push(`loading reservation <b>${gb(g.reserved_mb)} GiB</b>`);
 	if (g.external_mb > 0) stats.push(`other processes <b>${gb(g.external_mb)} GiB</b>`);
 	if (g.fresh && g.util_pct >= 0) stats.push(`utilization <b>${g.util_pct}%</b>`);
 	else stats.push("utilization unavailable");
@@ -276,7 +278,7 @@ function renderModels(st) {
 			<td><b>${esc(r.id)}</b></td>
 			<td><span class="tag ${esc(r.state)}">${esc(r.state)}</span></td>
 			<td><span class="tag ${esc(r.tier)}">${esc(r.tier)}</span></td>
-			<td class="num" title="${r.measured ? "reservation floor including observed peak" : "estimate until the first measurement"}">${r.measured ? "" : "~"}${gb(r.vram_mb)} GiB</td>
+			<td class="num" title="Estimate ${gb(r.estimate_mb)} GiB · sampled peak ${r.peak_mb ? gb(r.peak_mb) + ' GiB' : 'unknown'}">${r.measured ? "" : "~"}${gb(r.vram_mb)} GiB</td>
 			<td><span class="slots" title="${r.busy_slots}/${r.slots} slots busy">${slots}</span></td>
 			<td class="num">${since(now, r.loaded_at)}</td>
 			<td class="num">${r.load_seconds ? r.load_seconds.toFixed(1) + " s" : "—"}</td>
@@ -287,6 +289,10 @@ function renderModels(st) {
 	});
 	$("models").innerHTML = rows.join("") || `<tr><td colspan="10" class="empty">nothing loaded</td></tr>`;
 	$("models-count").textContent = (st.resident || []).length;
+	$("pending").textContent = (st.pending_loads || []).map(l =>
+		`${l.id}${l.pinned ? " (pinned)" : ""} · ${l.status}` +
+		(l.need_mb ? ` · needs ${gb(l.need_mb)} GiB of ${gb(l.capacity_mb)} GiB capacity` : "")
+	).join("  |  ");
 	const dis = st.disabled_models || [];
 	$("disabled").hidden = dis.length === 0;
 	$("disabled").textContent = dis.length ? "Disabled after repeated failures: " + dis.join(", ") + " (POST /admin/models/{id}/enable)" : "";

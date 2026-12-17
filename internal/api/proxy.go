@@ -626,11 +626,14 @@ func writeJobError(w http.ResponseWriter, committed bool, err error) {
 		msg = "request waited longer than max_wait; retry later or lower the load"
 		w.Header().Set("Retry-After", "5")
 	case errors.Is(err, scheduler.ErrModelDisabled):
-		status, code = http.StatusServiceUnavailable, "model_disabled"
+		status, code, msg = http.StatusServiceUnavailable, "model_disabled", scheduler.ErrModelDisabled.Error()
 	case errors.Is(err, scheduler.ErrModelTooLarge):
-		status, code = http.StatusServiceUnavailable, "model_too_large"
+		status, code, msg = http.StatusServiceUnavailable, "model_too_large", scheduler.ErrModelTooLarge.Error()
+		if fit, ok := errors.AsType[*scheduler.FitError](err); ok {
+			msg = fit.Error()
+		}
 	case errors.Is(err, scheduler.ErrLoadFailed):
-		status, code = http.StatusBadGateway, "model_load_failed"
+		status, code, msg = http.StatusBadGateway, "model_load_failed", scheduler.ErrLoadFailed.Error()
 	case errors.Is(err, scheduler.ErrInstanceFailed):
 		status, code = http.StatusBadGateway, "instance_failed"
 	case errors.Is(err, scheduler.ErrShuttingDown):

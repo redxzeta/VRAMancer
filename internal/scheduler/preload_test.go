@@ -26,11 +26,14 @@ func TestPreloadRetriesAfterExternalMemoryIsFreed(t *testing.T) {
 				mon.SetExternal(15000)
 			})
 			h.eventually(func(st State) bool { return st.GPU.ExternalMB == 15000 }, "GPU initially occupied")
+			if st := h.s.State(); st.Healthy == (models == pinned) {
+				t.Fatalf("wrong health for waiting preload: %+v", st)
+			}
 			if h.resident("embed") != nil {
 				t.Fatal("preload started without enough free memory")
 			}
 			h.gpu.SetExternal(0)
-			h.eventually(isReady("embed"), "preload recovers without a request")
+			h.eventually(func(st State) bool { return st.Healthy && len(st.PendingLoads) == 0 && isReady("embed")(st) }, "preload recovers without a request")
 			if n := h.loadsOf("embed"); n != 1 {
 				t.Fatalf("preload started %d loads, want one", n)
 			}
@@ -59,6 +62,24 @@ func TestPreloadSurvivesEvictionWait(t *testing.T) {
 	h.eventually(isReady("b"), "second preload completes after evicting the first")
 	if h.resident("a") != nil || h.loadsOf("a") != 1 || h.loadsOf("b") != 1 {
 		t.Fatalf("preloads were lost or repeatedly reloaded:%s", h.dump())
+	}
+}
+
+func TestAdminEvictionRetainsLoad(t *testing.T) {
+	models := "  a: {runtime: sim, capabilities: [chat], simulated_vram_mb: 4000, preload: true}\n" +
+		"  b: {runtime: sim, capabilities: [chat], simulated_vram_mb: 4000}\n" +
+		"  huge: {runtime: sim, capabilities: [chat], simulated_vram_mb: 9000}\n"
+	h := newHarnessWith(t, 7000, models, "  min_residency: 0s\n")
+	h.eventually(func(st State) bool { return st.Healthy && isReady("a")(st) && st.Resident[0].Measured }, "first model reconciled")
+	if err := h.s.LoadModel("huge"); !errors.Is(err, ErrModelTooLarge) || len(h.events(EvEvict)) != 0 {
+		t.Fatalf("impossible load must leave residency intact: %v%s", err, h.dump())
+	}
+	if err := h.s.LoadModel("b"); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually(isReady("b"), "accepted load survives eviction")
+	if h.loadsOf("b") != 1 || h.resident("a") != nil {
+		t.Fatal(h.dump())
 	}
 }
 
@@ -218,6 +239,9 @@ func TestPreloadWaitingAndPermanentFailureLogOnce(t *testing.T) {
 			}
 			status, level, pending := "waiting", "WARN", 1
 			if tooLarge {
+				if st := s.buildState(); st.Healthy || len(st.PendingLoads) != 1 || st.PendingLoads[0].Status != "model_too_large" {
+					t.Error("impossible pin reported healthy")
+				}
 				status, level, pending = "failed", "ERROR", 0
 			}
 			if strings.Count(logs.String(), "status="+status) != 1 || !strings.Contains(logs.String(), "level="+level) || len(s.preloads) != pending {

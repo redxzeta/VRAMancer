@@ -5,8 +5,9 @@ Start with `make doctor` for development problems. For a daemon you are authoriz
 ## Read a snapshot
 
 - Check `healthy`, `mode`, `gpu.ownership` and `gpu.fresh`. Compare `now` with `gpu.snapshot_at` only if a sample exists. Treat missing or stale measurements as unknown. A fresh sample cannot establish an external lease.
-- Compare `gpu.budget_mb` with `gpu.committed_mb`, then inspect `gpu.external_mb` and `resident[].vram_mb`. An unmeasured entry includes a reservation. `gpu.available_mb` is clamped at zero.
+- Compare `gpu.budget_mb` with `gpu.committed_mb`, then inspect `gpu.external_mb` and `resident[].vram_mb`. `gpu.reserved_mb` is the loading portion already included in commitments. Compare each charge with `estimate_mb`, the optional saved `peak_mb` and the latest matching PID sample in `gpu.processes`. `gpu.available_mb` is clamped at zero.
 - Group `queued` by `class` and inspect `waited_ms` and `waiting_for`. Partially dispatched jobs appear in `running`. Compare `dispatched` and `completed` with `resident[].busy_slots`. Treat null lists as empty.
+- Check `pending_loads` for missing pins and automatic loads. Compare `need_mb` including cold margin with `capacity_mb` after other pins. Both appear after the first valid sample. A `model_too_large` result cannot be resolved by waiting for external use to fall.
 - Check `disabled_models` and `recent_events`. The event buffer rolls over. `gpu.oom_cooldown_until` is present during the cold-start hold, even when another health problem takes precedence.
 
 State can include local process names, identifiers and addresses. Keep raw JSON and logs private. Share only sanitized symptoms and aggregates.

@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -111,7 +113,7 @@ type Scheduler struct {
 	// interactive job is freeing memory for its model or waiting for the
 	// load slot; lower classes then start no loads (see loadHold).
 	interactiveLoadPending bool
-	// preloads tracks startup loads until Ready, plus pinned recovery loads.
+	// preloads tracks startup and admin loads until Ready, plus pinned recovery loads.
 	preloads     map[string]*preloadState
 	mode         string
 	shuttingDown bool
@@ -214,14 +216,14 @@ func CheckPinnedFit(cfg *config.Config, specs map[string]*model.Spec, total int)
 	budget := total - cfg.GPU.HeadroomMB
 	need := 0
 	var ids []string
-	for _, id := range sortedSpecIDs(specs) {
+	for _, id := range slices.Sorted(maps.Keys(specs)) {
 		sp := specs[id]
 		if !sp.Pinned {
 			continue
 		}
 		est := sp.EstimateVRAMMB()
 		if est <= 0 {
-			continue // unknown file; the load will tell
+			return fmt.Errorf("pinned model %s: unknown VRAM estimate", id)
 		}
 		need += est
 		ids = append(ids, fmt.Sprintf("%s ~%d MB", id, est))

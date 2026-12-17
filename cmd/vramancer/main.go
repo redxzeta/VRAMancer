@@ -13,12 +13,13 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -250,11 +251,7 @@ func cmdModels(args []string) error {
 	if err != nil {
 		return err
 	}
-	ids := make([]string, 0, len(cfg.Models))
-	for id := range cfg.Models {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
+	ids := slices.Sorted(maps.Keys(cfg.Models))
 	specs := model.FromConfig(cfg)
 	fmt.Printf("%-16s %-12s %-22s %6s %4s %8s  %s\n", "ID", "RUNTIME", "CAPABILITIES", "CTX", "PAR", "EST MB", "FLAGS")
 	for _, id := range ids {
@@ -269,7 +266,11 @@ func cmdModels(args []string) error {
 			flags += fmt.Sprintf("aliases=%v", m.Aliases)
 		}
 		est := model.EstimateVRAM(specs[id])
-		fmt.Printf("%-16s %-12s %-22s %6d %4d %8d  %s\n", id, m.Runtime, strings.Join(m.Capabilities, ","), m.Ctx, m.Parallel, est.TotalMB, flags)
+		size := "unknown"
+		if est.TotalMB > 0 {
+			size = fmt.Sprint(est.TotalMB)
+		}
+		fmt.Printf("%-16s %-12s %-22s %6d %4d %8s  %s\n", id, m.Runtime, strings.Join(m.Capabilities, ","), m.Ctx, m.Parallel, size, flags)
 		if *explain {
 			fmt.Printf("%-16s   %s\n", "", est)
 		}

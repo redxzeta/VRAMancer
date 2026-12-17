@@ -208,7 +208,7 @@ func TestUnsafeConfiguration(t *testing.T) {
 			t.Error(extra)
 		}
 	}
-	for _, args := range [][]string{{"--host", "0.0.0.0"}, {"--parallel=32"}, {"--model", "other"}, {"-ctk", "unknown"}} {
+	for _, args := range [][]string{{"--host", "0.0.0.0"}, {"--parallel=32"}, {"--model", "other"}, {"-ctk", "unknown"}, {"--cpu-moe", "-ncmoe", "2"}, {"-ngl", "10", "--gpu-layers=20"}} {
 		if validateArgs(args) == nil {
 			t.Error(args)
 		}
@@ -255,6 +255,10 @@ func TestValidateErrors(t *testing.T) {
 		src  string
 		want string
 	}{
+		{"negative context", strings.Replace(minimal, "aliases: [gpt-4o]", "ctx: -1", 1), ".ctx must"},
+		{"more slots than tokens", strings.Replace(minimal, "aliases: [gpt-4o]", "ctx: 4\n    parallel: 5", 1), ".parallel must"},
+		{"media without chat", strings.Replace(minimal, "[chat]", "[vision]", 1), "require chat"},
+		{"mixed embedding", strings.Replace(minimal, "[chat]", "[embedding, chat]", 1), "dedicated"},
 		{
 			"unknown runtime",
 			"runtimes:\n  llamacpp: {binary: /x}\nmodels:\n  m: {runtime: nope, path: /p, capabilities: [chat]}\n",
@@ -456,6 +460,8 @@ families:
 func TestFamilyValidation(t *testing.T) {
 	cases := map[string]string{
 		"empty":                    "  f: {}\n",
+		"empty ID":                 "  '': {preferred: big}\n",
+		"empty alias":              "  f: {preferred: big, aliases: ['']}\n",
 		"unknown variant":          "  f: {preferred: nope}\n",
 		"embedding":                "  f: {preferred: embed}\n",
 		"twice":                    "  f: {preferred: big, compact: big}\n",

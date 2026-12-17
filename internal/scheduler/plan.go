@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -48,7 +49,7 @@ func (s *Scheduler) schedule() {
 	// Interactive jobs are always considered, each independently: one waiting
 	// for a load must not block another whose model is resident.
 	s.interactiveLoadPending = false
-	for _, js := range snapshotList(s.q.list(job.Interactive)) {
+	for _, js := range slices.Clone(s.q.list(job.Interactive)) {
 		s.planJob(js, now)
 	}
 
@@ -87,18 +88,18 @@ func (s *Scheduler) schedule() {
 			js.reason = reason
 		}
 	} else {
-		for _, js := range snapshotList(s.q.list(job.Background)) {
+		for _, js := range slices.Clone(s.q.list(job.Background)) {
 			s.planJob(js, now)
 		}
 		// Batch only runs when background has nothing waiting, except that
 		// a batch job overdue by batch_max_starvation gets one step at a
 		// time anyway.
 		if s.q.len(job.Background) == 0 {
-			for _, js := range snapshotList(s.q.list(job.Batch)) {
+			for _, js := range slices.Clone(s.q.list(job.Batch)) {
 				s.planJob(js, now)
 			}
 		} else {
-			for _, js := range snapshotList(s.q.list(job.Batch)) {
+			for _, js := range slices.Clone(s.q.list(job.Batch)) {
 				if !s.batchOverdue(js, now) || js.inflight > 0 {
 					js.reason = "background queued"
 					continue
@@ -112,14 +113,6 @@ func (s *Scheduler) schedule() {
 		}
 	}
 	s.updateGauges()
-}
-
-// snapshotList copies a queue slice so planJob may remove entries while we
-// iterate.
-func snapshotList(l []*jobState) []*jobState {
-	out := make([]*jobState, len(l))
-	copy(out, l)
-	return out
 }
 
 // interactiveMode reports whether background/batch steps must not start.
@@ -223,7 +216,7 @@ func (s *Scheduler) planJobLimited(js *jobState, now time.Time, maxSteps int) {
 				// persist, so waiting for another sample cannot resolve them.
 				js.reason = "waiting for VRAM"
 				if ent.Measured && ent.VRAMMB > s.capacityMB(sp) {
-					s.fail(js, ErrModelTooLarge, "admission")
+					s.fail(js, &FitError{ent.VRAMMB, s.capacityMB(sp)}, "admission")
 					return
 				}
 				if !s.res.Transitioning() {
@@ -511,7 +504,7 @@ func (s *Scheduler) planLoad(sp *model.Spec, c job.Class, overdue bool, now time
 	need := s.needMB(sp)
 	capacity := s.capacityMB(sp)
 	if need <= 0 || need > capacity {
-		return admNone, 0, nil, ErrModelTooLarge
+		return admNone, 0, nil, &FitError{need, capacity}
 	}
 	if s.res.Transitioning() {
 		return admPending, 0, nil, nil
@@ -599,6 +592,7 @@ func (s *Scheduler) buildState() State {
 		TotalMB:     s.snap.TotalMB,
 		BudgetMB:    s.budgetMB(),
 		UsedMB:      s.snap.UsedMB,
+		ReservedMB:  s.reservedMB(),
 		CommittedMB: s.committedMB(),
 		AvailableMB: s.availableMB(),
 		ExternalMB:  s.externalMB,
@@ -612,8 +606,36 @@ func (s *Scheduler) buildState() State {
 	}
 	st.Healthy = !s.shuttingDown && st.GPU.Fresh && s.reconciled && s.committedMB() <= s.budgetMB() && !now.Before(s.oomUntil) && st.GPU.Ownership != "quarantined"
 	st.GPU.Processes = s.gpuProcesses()
+	for id, sp := range s.specs {
+		p := s.preloads[id]
+		if p == nil && !sp.Pinned {
+			continue
+		}
+		if e, ok := s.res.Get(id); ok && e.State == residency.Ready {
+			continue
+		}
+		if sp.Pinned {
+			st.Healthy = false
+		}
+		load := PendingLoad{ID: id, Pinned: sp.Pinned, Status: "waiting"}
+		if p != nil && p.status != "" {
+			load.Status = p.status
+		}
+		if s.snapOK {
+			capacity := s.capacityMB(sp)
+			load.NeedMB, load.CapacityMB = s.needMB(sp), &capacity
+			if load.NeedMB > capacity {
+				load.Status = "model_too_large"
+			}
+		}
+		st.PendingLoads = append(st.PendingLoads, load)
+	}
+	slices.SortFunc(st.PendingLoads, func(a, b PendingLoad) int { return strings.Compare(a.ID, b.ID) })
 	for _, e := range s.res.All() {
+		peak, _ := s.store.Get(s.profileKey(e.Spec))
 		rm := ResidentModel{
+			EstimateMB:      e.Spec.EstimateVRAMMB(),
+			PeakMB:          peak.VRAMMB,
 			ID:              e.ID,
 			State:           string(e.State),
 			Tier:            string(s.res.Tier(e, now)),
@@ -651,7 +673,7 @@ func (s *Scheduler) buildState() State {
 		st.Disabled = append(st.Disabled, id)
 	}
 	sortJobStates(st.Running)
-	sortStrings(st.Disabled)
+	slices.Sort(st.Disabled)
 	return st
 }
 
@@ -709,5 +731,3 @@ func (s *Scheduler) jobState(js *jobState, now time.Time) JobState {
 func sortJobStates(l []JobState) {
 	sort.Slice(l, func(i, j int) bool { return l[i].Enqueued.Before(l[j].Enqueued) })
 }
-
-func sortStrings(l []string) { sort.Strings(l) }

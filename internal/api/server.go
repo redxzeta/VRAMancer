@@ -147,11 +147,11 @@ func (s *Server) adminModel(op string) http.HandlerFunc {
 			err = s.sched.EnableModel(id)
 		}
 		if err != nil {
-			status := http.StatusConflict
-			if errors.Is(err, scheduler.ErrShuttingDown) {
-				status = http.StatusServiceUnavailable
+			if errors.Is(err, scheduler.ErrModelTooLarge) || errors.Is(err, scheduler.ErrModelDisabled) || errors.Is(err, scheduler.ErrShuttingDown) {
+				writeJobError(w, false, err)
+				return
 			}
-			WriteError(w, status, "server_error", "admin_"+op+"_failed", "operation unavailable")
+			WriteError(w, http.StatusConflict, "server_error", "admin_"+op+"_failed", "operation unavailable")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "model": id, "op": op})

@@ -29,7 +29,10 @@ func Prepare(specs map[string]*Spec) error {
 	headers := map[string]*gguf.File{}
 	for _, sp := range specs {
 		if sp.RuntimeType == "simulation" {
-			sp.estimate = EstimateVRAM(sp)
+			if sp.SimulatedVRAMMB <= 0 {
+				return fmt.Errorf("model %s: unknown simulated VRAM size", sp.ID)
+			}
+			sp.estimateMB = sp.SimulatedVRAMMB
 			continue
 		}
 		f := headers[sp.Path]
@@ -48,7 +51,7 @@ func Prepare(specs map[string]*Spec) error {
 		if !sp.Unchanged() {
 			return fmt.Errorf("model %s: missing or changed launch files", sp.ID)
 		}
-		sp.estimate = e
+		sp.estimateMB = e.TotalMB
 	}
 	return nil
 }
@@ -79,6 +82,9 @@ const (
 func mib(n uint64) int { return int((n + mb - 1) / mb) }
 
 func estimateFromGGUF(sp *Spec, f *gguf.File) (Estimate, error) {
+	if kind, ok := f.KV["general.type"]; ok && kind != "model" {
+		return Estimate{}, fmt.Errorf("expected a model GGUF, unsupported general.type")
+	}
 	if f.Arch() == "" || len(f.Tensors) == 0 || sp.Ctx <= 0 || sp.Parallel <= 0 {
 		return Estimate{}, fmt.Errorf("missing model metadata")
 	}
@@ -372,6 +378,9 @@ func cacheTypeBytes(args []string) (k, v float64) {
 
 // String renders the breakdown on one line.
 func (e Estimate) String() string {
+	if e.TotalMB <= 0 {
+		return "unknown [" + strings.Join(e.Notes, "; ") + "]"
+	}
 	s := fmt.Sprintf("%d MB (%s: weights %d + kv %d + mmproj %d + overhead %d; host embeddings %d",
 		e.TotalMB, e.Method, e.WeightsMB, e.KVMB, e.MMProjMB, e.OverheadMB, e.EmbedMB)
 	if e.HostWeightsMB > 0 {

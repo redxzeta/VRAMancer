@@ -123,13 +123,6 @@ models:
 	}
 }
 
-func TestEstimateVRAMUnknownFile(t *testing.T) {
-	s := &Spec{RuntimeType: "llamacpp", Path: "/does/not/exist.gguf", Ctx: 4096, Parallel: 1}
-	if got := s.EstimateVRAMMB(); got != 0 {
-		t.Errorf("unknown file should estimate 0, got %d", got)
-	}
-}
-
 func TestProfileObservations(t *testing.T) {
 	var p Profile
 	p.ObserveLoad(10 * time.Second)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"strconv"
@@ -164,12 +165,37 @@ func parseInferenceRequest(r *http.Request, kind job.Kind, cfg *config.Config, m
 	}
 
 	// model or family resolution and capability
+	var media []string // capabilities the message content needs
+	if kind == job.Chat {
+		parts := contentParts(body)
+		if parts["image_url"] || parts["input_image"] {
+			media = append(media, config.CapVision)
+		}
+		if parts["input_audio"] {
+			media = append(media, config.CapAudio)
+		}
+	}
+	canServe := func(m config.Model) bool {
+		for _, cap := range media {
+			if !m.HasCapability(cap) {
+				return false
+			}
+		}
+		return capabilityOK(kind, m)
+	}
+	need := endpointName(kind)
+	if len(media) > 0 {
+		need += " with " + strings.Join(media, " and ") + " input"
+	}
 	if id, ok := cfg.ResolveModel(modelName); ok {
+		if bodyOpts.Quality != "" || r.Header.Get(HeaderQuality) != "" {
+			return nil, badRequest("invalid_quality", "quality applies only to model families")
+		}
 		req.modelID = id
 		m := cfg.Models[id]
-		if !capabilityOK(kind, m) {
+		if !canServe(m) {
 			return nil, badRequest("model_capability",
-				fmt.Sprintf("model %q (capabilities %v) cannot serve %s", id, m.Capabilities, endpointName(kind)))
+				fmt.Sprintf("model %q (capabilities %v) cannot serve %s", id, m.Capabilities, need))
 		}
 		body["model"], _ = json.Marshal(id)
 	} else if fam, ok := cfg.ResolveFamily(modelName); ok {
@@ -181,31 +207,12 @@ func parseInferenceRequest(r *http.Request, kind job.Kind, cfg *config.Config, m
 		if err != nil {
 			return nil, badRequest("invalid_quality", "invalid quality")
 		}
-		var media []string // capabilities the message content needs
-		if kind == job.Chat {
-			parts := contentParts(body)
-			if parts["image_url"] || parts["input_image"] {
-				media = append(media, config.CapVision)
-			}
-			if parts["input_audio"] {
-				media = append(media, config.CapAudio)
-			}
-		}
 		for _, v := range cfg.Families[fam].Variants(quality) {
-			m := cfg.Models[v]
-			ok := capabilityOK(kind, m)
-			for _, c := range media {
-				ok = ok && m.HasCapability(c)
-			}
-			if ok {
+			if canServe(cfg.Models[v]) {
 				req.variants = append(req.variants, v)
 			}
 		}
 		if len(req.variants) == 0 {
-			need := endpointName(kind)
-			if len(media) > 0 {
-				need += " with " + strings.Join(media, " and ") + " input"
-			}
 			return nil, badRequest("model_capability",
 				fmt.Sprintf("family %q has no variant at quality %s or better that can serve %s", fam, quality, need))
 		}
@@ -355,10 +362,7 @@ func (req *inferenceRequest) marshalBody() []byte {
 
 // chunkBody returns the body with input replaced by items [lo, hi).
 func (req *inferenceRequest) chunkBody(lo, hi int) []byte {
-	clone := make(map[string]json.RawMessage, len(req.body))
-	for k, v := range req.body {
-		clone[k] = v
-	}
+	clone := maps.Clone(req.body)
 	clone["input"], _ = json.Marshal(req.input[lo:hi])
 	b, _ := json.Marshal(clone)
 	return b

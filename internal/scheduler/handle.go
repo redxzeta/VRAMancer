@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -40,6 +41,15 @@ var (
 	ErrShuttingDown   = errors.New("scheduler is shutting down")
 	ErrStepFailed     = errors.New("step failed")
 )
+
+// FitError carries only safe, numeric admission details for clients.
+type FitError struct{ NeedMB, CapacityMB int }
+
+func (e *FitError) Error() string {
+	return fmt.Sprintf("model needs %d MiB but capacity is %d MiB after headroom and other pins", e.NeedMB, e.CapacityMB)
+}
+
+func (e *FitError) Unwrap() error { return ErrModelTooLarge }
 
 // Handle is the API layer's side of a submitted job.
 //

@@ -126,8 +126,24 @@ func errCode(t *testing.T, resp *http.Response) string {
 
 // ---- static endpoints ----
 
+func (l *live) waitForPin(t *testing.T) {
+	t.Helper()
+	until := time.Now().Add(2 * time.Second)
+	for {
+		st := l.sched.State()
+		if st.Healthy && len(st.Resident) == 1 && st.Resident[0].Measured {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal(st)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestHealthAndHeaders(t *testing.T) {
 	l := newLive(t)
+	l.waitForPin(t)
 	resp, err := http.Get(l.ts.URL + "/health")
 	if err != nil {
 		t.Fatal(err)
@@ -300,57 +316,6 @@ func TestCompletionsOnChatModel(t *testing.T) {
 	resp.Body.Close()
 }
 
-func TestEmbeddingsChunked(t *testing.T) {
-	l := newLive(t)
-	inputs := make([]string, 10)
-	for i := range inputs {
-		inputs[i] = fmt.Sprintf("\"doc %d\"", i)
-	}
-	body := `{"model":"embed","input":[` + strings.Join(inputs, ",") + `]}`
-	resp := l.post(t, "/v1/embeddings", body, map[string]string{HeaderClass: "background"})
-	if resp.StatusCode != 200 {
-		t.Fatalf("status %d: %s", resp.StatusCode, errCode(t, resp))
-	}
-	if resp.Header.Get(HeaderQueueMS) == "" {
-		t.Error("queue header missing")
-	}
-	out := readJSON(t, resp)
-	data := out["data"].([]any)
-	if len(data) != 10 {
-		t.Fatalf("data = %d items", len(data))
-	}
-	for i, d := range data {
-		item := d.(map[string]any)
-		if int(item["index"].(float64)) != i {
-			t.Errorf("item %d has index %v", i, item["index"])
-		}
-		emb := item["embedding"].([]any)
-		// the simulation encodes the chunk-local index in the last dimension: 0..3, 0..3, 0..1
-		if int(emb[7].(float64)) != i%4 {
-			t.Errorf("item %d embedding marker %v, want %d", i, emb[7], i%4)
-		}
-	}
-	usage := out["usage"].(map[string]any)
-	if int(usage["prompt_tokens"].(float64)) != 80 {
-		t.Errorf("usage = %v", usage)
-	}
-	if got := l.rt.Instance("embed").Requests(); got != 3 {
-		t.Errorf("upstream requests = %d, want 3 chunks", got)
-	}
-}
-
-func TestEmbeddingsSingleString(t *testing.T) {
-	l := newLive(t)
-	resp := l.post(t, "/v1/embeddings", `{"model":"embed","input":"hello"}`, nil)
-	if resp.StatusCode != 200 {
-		t.Fatalf("status %d", resp.StatusCode)
-	}
-	out := readJSON(t, resp)
-	if len(out["data"].([]any)) != 1 {
-		t.Errorf("data = %v", out["data"])
-	}
-}
-
 type embeddingCaptureTransport struct {
 	http.RoundTripper
 	mu     sync.Mutex
@@ -406,7 +371,10 @@ func TestEmbeddingsInputFormsEndToEnd(t *testing.T) {
 			capture.mu.Lock()
 			capture.bodies = nil
 			capture.mu.Unlock()
-			resp := l.post(t, "/v1/embeddings", `{"model":"embed","encoding_format":"float","input":`+tc.input+`}`, nil)
+			resp := l.post(t, "/v1/embeddings", `{"model":"embed","encoding_format":"float","input":`+tc.input+`}`, map[string]string{HeaderClass: "background"})
+			if resp.Header.Get(HeaderQueueMS) == "" {
+				t.Error("queue header missing")
+			}
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("status %d: %s", resp.StatusCode, errCode(t, resp))
 			}
@@ -545,18 +513,7 @@ func TestAdminEndpoints(t *testing.T) {
 		t.Errorf("unload pinned: %d", resp.StatusCode)
 	}
 	resp.Body.Close()
-	// Admin requests do not queue behind a preload. Wait for reconciliation.
-	until := time.Now().Add(2 * time.Second)
-	for {
-		st := l.sched.State()
-		if st.Healthy && len(st.Resident) == 1 && st.Resident[0].Measured {
-			break
-		}
-		if time.Now().After(until) {
-			t.Fatal(st)
-		}
-		time.Sleep(time.Millisecond)
-	}
+	l.waitForPin(t)
 	// load chat -> 200, appears resident
 	resp = l.post(t, "/admin/models/chat/load", "", nil)
 	if resp.StatusCode != 200 {

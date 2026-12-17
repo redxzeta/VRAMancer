@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/redxzeta/VRAMancer/internal/job"
@@ -44,7 +46,7 @@ func (s *Scheduler) retryPreloads(now time.Time) {
 	if s.shuttingDown || len(s.preloads) == 0 {
 		return
 	}
-	ids := sortedSpecIDs(s.specs)
+	ids := slices.Sorted(maps.Keys(s.preloads))
 	for _, pinned := range []bool{true, false} {
 		for _, id := range ids {
 			sp, p := s.specs[id], s.preloads[id]
@@ -79,15 +81,9 @@ func (s *Scheduler) retryPreloads(now time.Time) {
 			}
 			status, err := s.ensureLoaded(sp, job.Background, false, now)
 			if errors.Is(err, ErrModelTooLarge) {
-				need, capacity := s.needMB(sp), s.capacityMB(sp)
-				if need > capacity {
-					// The device/configuration cannot fit it even after all
-					// external usage goes away. Do not retry on every tick.
-					s.logPreload(sp, p, "failed", fmt.Sprintf("needs %d MB, device/configuration can provide at most %d MB", need, capacity))
-					delete(s.preloads, id)
-				} else {
-					s.logPreload(sp, p, "waiting", "external GPU usage prevents the load")
-				}
+				s.logPreload(sp, p, "failed", err.Error())
+				s.event(EvLoadFail, id, err.Error())
+				delete(s.preloads, id)
 				continue
 			}
 			if err != nil {

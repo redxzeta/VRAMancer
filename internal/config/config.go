@@ -10,13 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.yaml.in/yaml/v3"
 
@@ -435,13 +437,25 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	// Names (ids + aliases) must be unique across all models.
-	seen := map[string]string{} // name -> owning model id
-	ids := sortedKeys(c.Models)
-	for _, id := range ids {
+	// Models and families share a request namespace. IDs also appear in headers.
+	seen := map[string]string{}
+	register := func(owner, name string) {
+		switch {
+		case strings.TrimSpace(name) == "" || strings.IndexFunc(name, unicode.IsControl) >= 0:
+			add("%s: invalid empty name or control character", owner)
+		case strings.Contains(name, "@"):
+			add("%s: %q must not contain '@' (reserved for class suffix)", owner, name)
+		case seen[name] != "":
+			add("%s: %q already used by %s", owner, name, seen[name])
+		default:
+			seen[name] = owner
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(c.Models)) {
 		m := c.Models[id]
-		if strings.Contains(id, "@") {
-			add("models.%s: id must not contain '@' (reserved for class suffix)", id)
+		register("models."+id, id)
+		for _, a := range m.Aliases {
+			register("models."+id+".aliases", a)
 		}
 		rt, ok := c.Runtimes[m.Runtime]
 		if !ok {
@@ -461,48 +475,36 @@ func (c *Config) Validate() error {
 				add("models.%s.capabilities: unknown %q", id, cap)
 			}
 		}
-		if id == "" || len(id) > 128 || strings.ContainsAny(id, "/\\\r\n") {
+		if (m.HasCapability(CapVision) || m.HasCapability(CapAudio)) && !m.HasCapability(CapChat) {
+			add("models.%s: vision and audio require chat", id)
+		}
+		if m.HasCapability(CapEmbedding) && len(m.Capabilities) != 1 {
+			add("models.%s: use a dedicated embedding model", id)
+		}
+		if len(id) > 128 || id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
 			add("invalid model id")
 		}
 		if rt.Type == RuntimeLlamaCpp {
-			if err := validateArgs(append(append([]string{}, rt.DefaultArgs...), m.Args...)); err != nil {
+			if err := validateArgs(slices.Concat(rt.DefaultArgs, m.Args)); err != nil {
 				add("models.%s: %v", id, err)
 			}
 		}
-		if m.SimulatedVRAMMB > 1<<30 || m.Ctx > 1<<22 || m.Parallel > 32 || m.Parallel > m.Ctx {
-			add("models.%s: invalid size or concurrency", id)
+		if m.SimulatedVRAMMB > 1<<30 {
+			add("models.%s: simulated_vram_mb exceeds limit", id)
 		}
-		if m.Ctx <= 0 {
-			add("models.%s.ctx must be > 0", id)
+		if m.Ctx <= 0 || m.Ctx > 1<<22 {
+			add("models.%s.ctx must be between 1 and 4194304", id)
 		}
-		if m.Parallel <= 0 {
-			add("models.%s.parallel must be > 0", id)
-		}
-		if prev, dup := seen[id]; dup {
-			add("models.%s: name already used by %s", id, prev)
-		}
-		seen[id] = id
-		for _, a := range m.Aliases {
-			if strings.Contains(a, "@") {
-				add("models.%s.aliases: %q must not contain '@'", id, a)
-			}
-			if prev, dup := seen[a]; dup {
-				add("models.%s.aliases: %q already used by %s", id, a, prev)
-				continue
-			}
-			seen[a] = id
+		if m.Parallel <= 0 || m.Parallel > 32 || m.Parallel > m.Ctx {
+			add("models.%s.parallel must be between 1 and 32 and cannot exceed ctx", id)
 		}
 	}
-
-	for _, id := range sortedKeys(c.Families) {
+	for _, id := range slices.Sorted(maps.Keys(c.Families)) {
 		f := c.Families[id]
-		if strings.Contains(id, "@") {
-			add("families.%s: id must not contain '@' (reserved for class suffix)", id)
+		register("families."+id, id)
+		for _, a := range f.Aliases {
+			register("families."+id+".aliases", a)
 		}
-		if prev, dup := seen[id]; dup {
-			add("families.%s: name already used by %s", id, prev)
-		}
-		seen[id] = "family " + id
 		variants := f.Variants(QualityCompact)
 		if len(variants) == 0 {
 			add("families.%s: set at least one of preferred, balanced, compact", id)
@@ -521,16 +523,6 @@ func (c *Config) Validate() error {
 			if m.HasCapability(CapEmbedding) {
 				add("families.%s: %q is an embedding model; vectors from different models are not comparable, so embeddings cannot be served by a family", id, v)
 			}
-		}
-		for _, a := range f.Aliases {
-			if strings.Contains(a, "@") {
-				add("families.%s.aliases: %q must not contain '@'", id, a)
-			}
-			if prev, dup := seen[a]; dup {
-				add("families.%s.aliases: %q already used by %s", id, a, prev)
-				continue
-			}
-			seen[a] = "family " + id
 		}
 	}
 
@@ -594,7 +586,9 @@ func (c *Config) CheckFiles() error {
 			errs = append(errs, fmt.Errorf("models.%s.path: %w", id, err))
 		}
 		if m.MMProj != "" {
-			if _, err := os.Stat(m.MMProj); err != nil {
+			if st, err := os.Stat(m.MMProj); err == nil && !st.Mode().IsRegular() {
+				errs = append(errs, fmt.Errorf("models.%s.mmproj: regular file required", id))
+			} else if err != nil {
 				errs = append(errs, fmt.Errorf("models.%s.mmproj: %w", id, err))
 			}
 		}
@@ -608,10 +602,8 @@ func (c *Config) ResolveModel(name string) (string, bool) {
 		return name, true
 	}
 	for id, m := range c.Models {
-		for _, a := range m.Aliases {
-			if a == name {
-				return id, true
-			}
+		if slices.Contains(m.Aliases, name) {
+			return id, true
 		}
 	}
 	return "", false
@@ -623,10 +615,8 @@ func (c *Config) ResolveFamily(name string) (string, bool) {
 		return name, true
 	}
 	for id, f := range c.Families {
-		for _, a := range f.Aliases {
-			if a == name {
-				return id, true
-			}
+		if slices.Contains(f.Aliases, name) {
+			return id, true
 		}
 	}
 	return "", false
@@ -634,12 +624,7 @@ func (c *Config) ResolveFamily(name string) (string, bool) {
 
 // HasCapability reports whether model id declares cap.
 func (m Model) HasCapability(cap string) bool {
-	for _, c := range m.Capabilities {
-		if c == cap {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(m.Capabilities, cap)
 }
 
 // DefaultConfigPath returns $XDG_CONFIG_HOME/vramancer/config.yaml.
@@ -701,26 +686,34 @@ func expandHome(p string) string {
 	return p
 }
 
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 // Only accept launch controls with understood memory and binding semantics.
 func validateArgs(args []string) error {
+	// Treat aliases as the same launch control across defaults and model args.
+	aliases := map[string]string{
+		"-ngl": "--gpu-layers", "--n-gpu-layers": "--gpu-layers",
+		"-cmoe": "--cpu-moe", "-ncmoe": "--n-cpu-moe",
+		"-ctk": "--cache-type-k", "-ctv": "--cache-type-v", "-fa": "--flash-attn", "-t": "--threads",
+	}
+	seen := map[string]bool{}
 	for i := 0; i < len(args); i++ {
 		flag, val, inline := strings.Cut(args[i], "=")
+		if name := aliases[flag]; name != "" {
+			flag = name
+		}
+		if seen[flag] {
+			return fmt.Errorf("duplicate launch option %s", flag)
+		}
+		seen[flag] = true
+		if seen["--cpu-moe"] && seen["--n-cpu-moe"] {
+			return errors.New("choose either --cpu-moe or --n-cpu-moe")
+		}
 		switch flag {
-		case "--jinja", "--cpu-moe", "-cmoe", "--no-mmap":
+		case "--jinja", "--cpu-moe", "--no-mmap":
 			if inline {
 				return fmt.Errorf("unexpected value for %s", flag)
 			}
 			continue
-		case "--flash-attn", "-fa", "-ngl", "--gpu-layers", "--n-gpu-layers", "-ncmoe", "--n-cpu-moe", "--cache-type-k", "--cache-type-v", "-ctk", "-ctv", "--threads", "-t":
+		case "--flash-attn", "--gpu-layers", "--n-cpu-moe", "--cache-type-k", "--cache-type-v", "--threads":
 		default:
 			return errors.New("unsupported runtime argument")
 		}
@@ -732,11 +725,11 @@ func validateArgs(args []string) error {
 			val = args[i]
 		}
 		switch flag {
-		case "--flash-attn", "-fa":
+		case "--flash-attn":
 			if val != "on" && val != "off" && val != "auto" {
 				return errors.New("invalid flash attention mode")
 			}
-		case "--cache-type-k", "--cache-type-v", "-ctk", "-ctv":
+		case "--cache-type-k", "--cache-type-v":
 			switch val {
 			case "f16", "f32", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1":
 			default:

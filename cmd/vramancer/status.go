@@ -156,6 +156,13 @@ func renderState(st scheduler.State, p palette, maxEvents int) string {
 	}
 	w("\n")
 
+	for _, load := range st.PendingLoads {
+		w("  %s  %s", load.ID, load.Status)
+		if load.CapacityMB != nil {
+			w("  need %d MiB, capacity %d MiB", load.NeedMB, *load.CapacityMB)
+		}
+		w("\n")
+	}
 	// Resident models: one bar each, proportional to the budget.
 	w("%sRESIDENT%s\n", p.bold, p.reset)
 	if len(st.Resident) == 0 {
